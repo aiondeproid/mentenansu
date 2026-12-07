@@ -735,6 +735,12 @@ dialog#modal.wide { width: min(1240px, calc(100vw - 24px)); }
 .cal-scale .small { font-size: 11px; max-width: 110px; }
 .cal-sub { font-size: 11px; color: var(--muted); white-space: nowrap; }
 .cal-sub.ng-text { color: var(--lv-over); font-weight: 600; }
+.cal-mag .mag-g { display: flex; flex-wrap: wrap; gap: 4px; max-width: 290px; }
+.cal-mag .mag-g span { display: inline-flex; flex-direction: column; align-items: center; }
+.cal-mag .mag-g i { font-style: normal; }
+.cal-mag input.low { color: var(--lv-over); font-weight: 700; border-color: var(--lv-over); }
+.cal-mag td input[name=action] { width: 150px; }
+.cal-spares input[name=label] { width: 110px; }
 
 /* ロス調査 */
 .news-kind.k-loss { background: #9a4d00; }
@@ -776,3 +782,42 @@ dialog#modal.wide { width: min(1240px, calc(100vw - 24px)); }
 /* 項目の種別（定期 / 臨時） */
 .rule-type { display: flex; flex-wrap: wrap; gap: 6px 18px; padding-top: 4px; }
 .rule-type label { display: inline-flex; align-items: center; gap: 4px; font-weight: normal; cursor: pointer; }
+
+/* 稟議書 */
+.news-kind.k-ringi { background: #5b4b8a; }
+.radio-row { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; padding-top: 2px; }
+.radio-row .check { font-weight: normal; gap: 4px; }
+.rg-head { display: flex; justify-content: space-between; gap: 14px; flex-wrap: wrap; align-items: flex-start; }
+.rg-head h2 { margin: 4px 0 6px; font-size: 20px; }
+.rg-head-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.rg-warn { margin: 12px 0; display: grid; gap: 4px; }
+.rg-warn p { margin: 0; padding: 8px 12px; border-radius: 6px; font-size: 14px; }
+.rg-warn p.warn { background: var(--lv-soon-bg); color: #6b4300; }
+.rg-warn p.info { background: #eef3f8; color: #2c4a66; }
+.rg-docs tr.rg-off td { opacity: .5; }
+.rg-flow { margin: 4px 0 0; padding-left: 22px; }
+.rg-flow li { margin: 2px 0; }
+.rg-eqs { display: flex; flex-wrap: wrap; gap: 8px; }
+.rg-eq { border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: 6px 10px; display: flex; gap: 8px; align-items: center; }
+.rg-items { width: 100%; border-collapse: collapse; }
+.rg-items th { font-size: 12px; font-weight: 700; color: var(--text-2); text-align: left; padding: 2px 4px; }
+.rg-items td { padding: 2px 3px; }
+.rg-items input { width: 100%; padding: 6px 8px; border: 1px solid #cfcec9; border-radius: 6px; font: inherit; }
+.rg-items input[readonly] { background: #f4f4f2; }
+.rg-eq-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.rg-eq-chips .chip { cursor: default; display: inline-flex; align-items: center; gap: 4px; }
+.rg-eq-chips .chip button { border: 0; background: none; cursor: pointer; color: var(--text-2); padding: 0 2px; }
+.rg-capex-det { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+.rg-capex-det summary { cursor: pointer; font-weight: 700; }
+.rg-out-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px 14px; margin: 10px 0; }
+.rg-out-list .check { font-weight: normal; }
+.capex-text p { margin: 0 0 8px; font-size: 14px; color: var(--text-2); }
+.capex-amount { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin: 8px 0; }
+.capex-steps { padding-left: 22px; margin: 8px 0; }
+.capex-steps li { margin: 0 0 10px; }
+.capex-steps li.current strong { color: var(--brand); }
+.capex-btns { display: flex; gap: 6px; margin-top: 4px; }
+.capex-result { padding: 10px 14px; border-radius: 8px; margin: 8px 0; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 16px; }
+.capex-result.capex { background: #fdecef; }
+.capex-result.repair { background: #e9f5ec; }
+.pre { white-space: pre-wrap; }

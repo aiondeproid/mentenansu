@@ -45,9 +45,6 @@ echo  止めるときは この画面で Ctrl + C を押すか、画面を閉じてください
 echo ============================================================
 echo.
 
-rem 起動を少し待ってからブラウザを開く
-start "" /min cmd /c "timeout /t 3 /nobreak >nul & start "" http://localhost:%MAINT_PORT%/"
-
 python app.py
 
 echo.

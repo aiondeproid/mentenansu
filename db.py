@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS equipment (
     serial_no TEXT,
     manufactured TEXT,
     delivered TEXT,
+    renewed TEXT,              -- 更新年月日（設備を入れ替えた・オーバーホールした日。YYYY-MM-DD）
     area TEXT DEFAULT '前処理',
     status TEXT DEFAULT '稼働', -- 稼働 / 廃止
     note TEXT,
@@ -397,6 +398,56 @@ CREATE TABLE IF NOT EXISTS losses (
 CREATE INDEX IF NOT EXISTS idx_losses_date ON losses(occurred_date);
 CREATE INDEX IF NOT EXISTS idx_losses_eq ON losses(equipment_id);
 
+-- 稟議（稟議書関連書類 1 件分）。選択肢・ルールは ringi.py。書類ごとの追加項目は docs（JSON）
+CREATE TABLE IF NOT EXISTS ringi (
+    id INTEGER PRIMARY KEY,
+    dept_code TEXT,            -- （起案部署番号）
+    ringi_no TEXT,             -- 稟第 ○－○ 号 の ○－○
+    title TEXT,                -- 件名
+    plant TEXT, dept TEXT,     -- 工場・起案部署名
+    status TEXT DEFAULT '起案中',  -- ringi.STATUSES
+    drafted_on TEXT, decided_on TEXT, decision_no TEXT, decision_result TEXT,  -- 起案日・決裁日・決裁番号・決裁内容
+    registration_no TEXT, registered_on TEXT,   -- 総務部記入欄（管理台帳の登録№）
+    report_required TEXT,      -- 実施後の報告 要 / 不要
+    budget_type TEXT, budget_month TEXT, budget_amount INTEGER,  -- 予算内 / 予算外、予算月（YYYY-MM）、予算金額（千円）
+    contract_required TEXT,    -- 契約書 要 / 不要
+    custom_spec INTEGER DEFAULT 0,      -- 特注仕様・開発機（機械製造契約書の条件）
+    machine_contract INTEGER DEFAULT 1, -- 機械製造契約書を作る（契約書「要」のとき）
+    nda_required INTEGER DEFAULT 0,     -- 秘密保持契約書を作る
+    disposal INTEGER DEFAULT 0,         -- 除却稟議（一般稟議書【除却】）
+    purpose TEXT, summary TEXT, vendor TEXT, invest_class TEXT,
+    delivery_date TEXT, acceptance_month TEXT,  -- 納入日（YYYY-MM-DD）・検収予定月（YYYY-MM）
+    items TEXT,                -- 明細 JSON [{desc, qty, unit, unit_price, amount}]
+    discount INTEGER,          -- 値引き（円）
+    amount INTEGER,            -- 投資金額（税抜・円）= 明細の合計 − 値引き
+    payment TEXT, payment_note TEXT,
+    attachments TEXT, attach_pages INTEGER,      -- 添付書類 有 / 無、枚数
+    circulation TEXT,          -- 回議部署 JSON [{dept, date}]
+    opinion TEXT,
+    skip_stamps TEXT,          -- 決裁上申の不要（／）欄 JSON。空なら決裁区分の初期値
+    approval_level TEXT,       -- 決裁区分（保存時に計算）
+    capex TEXT,                -- 資本的支出か修繕費かの判定 JSON {answers, result}
+    docs TEXT,                 -- 書類ごとの項目 JSON {mokuromi: {...}, env: {...}, ...}
+    note TEXT,
+    author TEXT, created_at TEXT, updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ringi_drafted ON ringi(drafted_on);
+
+CREATE TABLE IF NOT EXISTS ringi_equipment (    -- 稟議 ⇔ 設備（検収完了で設備ごとに作業記録を作る）
+    ringi_id INTEGER NOT NULL REFERENCES ringi(id),
+    equipment_id INTEGER NOT NULL REFERENCES equipment(id),
+    record_id INTEGER REFERENCES records(id),
+    PRIMARY KEY (ringi_id, equipment_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ringi_eq ON ringi_equipment(equipment_id);
+
+CREATE TABLE IF NOT EXISTS ringi_files (        -- 添付（見積書・図面など）。本体は data/record_files/
+    id INTEGER PRIMARY KEY,
+    ringi_id INTEGER NOT NULL REFERENCES ringi(id),
+    kind TEXT,                 -- ringi.FILE_KINDS
+    file TEXT NOT NULL, name TEXT, size INTEGER, created_at TEXT
+);
+
 -- 画面で変えられる設定（ロスの時間単価など）
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
@@ -529,7 +580,7 @@ def migrate_records(conn):
 EQ_FIELD_LABELS = {
     "code": "設備No", "name": "正式名", "nickname": "通称", "category": "種類", "subgroup": "小分類", "model": "型式", "maker": "メーカー",
     "vendor_id": "取引業者", "supplier": "納入業者", "asset_no": "資産No", "serial_no": "製造番号", "manufactured": "製造年",
-    "delivered": "納入年月日", "area": "エリア", "status": "状態", "note": "メモ", "current_hours": "アワーメーター",
+    "delivered": "納入年月日", "renewed": "更新年月日", "area": "エリア", "status": "状態", "note": "メモ", "current_hours": "アワーメーター",
     "files": "添付ファイル",
 }
 
@@ -569,7 +620,7 @@ def init_db(conn):
         if col not in cols:
             conn.execute(f"ALTER TABLE records ADD COLUMN {col} TEXT")
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(equipment)")}
-    for col in ("source_file", "nickname", "category", "subgroup"):  # subgroup = 小分類（種類の中の枠）
+    for col in ("source_file", "nickname", "category", "subgroup", "renewed"):  # subgroup = 小分類（種類の中の枠）、renewed = 更新年月日
         if col not in cols:
             conn.execute(f"ALTER TABLE equipment ADD COLUMN {col} TEXT")
     # 箇所ごとの点検結果（pla_results）はチェック表ごと（pla_checks）に置き換えた。記録がなければ消す

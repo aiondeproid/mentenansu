@@ -109,6 +109,7 @@ const routes = {
   dashboard: ["ダッシュボード", renderDashboard],
   records: ["作業計画/履歴", renderRecords],
   losses: ["ロス調査", renderLosses],
+  ringi: ["稟議書", renderRingi],
   calendar: ["工事点検計画", renderCalendar],
   plans: ["交換アラート", renderPlans],
   equipment: ["設備台帳", renderEquipment],
@@ -144,6 +145,7 @@ async function refreshBadges() {
     setBadge("#badge-plans", d.rules_over.length + d.rules_soon.length);
     setBadge("#badge-parts", d.parts_alert.length);
     setBadge("#badge-losses", d.losses_pending);
+    setBadge("#badge-ringi", d.ringi_open);
     setBadge("#badge-news", unreadNews(d.news).length);
   } catch { /* バッジは補助表示なので無視 */ }
 }
@@ -168,7 +170,7 @@ function markNewsSeen(at) {
 const isUnread = (n, seen) => n.at > seen && !(n.by && n.by === currentUser());
 const unreadNews = news => { const seen = newsSeen(news); return (news || []).filter(n => isUnread(n, seen)); };
 
-const NEWS_KIND_CLASS = { 作業記録: "record", 設備台帳: "equipment", 交換アラート: "rule", 部品: "part", プラ点検: "pla", 取引業者: "vendor", 通知: "notify", 測定機器: "instrument", ロス調査: "loss" };
+const NEWS_KIND_CLASS = { 作業記録: "record", 設備台帳: "equipment", 交換アラート: "rule", 部品: "part", プラ点検: "pla", 取引業者: "vendor", 通知: "notify", 測定機器: "instrument", ロス調査: "loss", 稟議: "ringi" };
 const NEWS_PAGE = { catalog: "#/parts/catalog", pla: "#/pla", vendor: "#/vendors", notify: "#/notify" };
 
 function newsWhen(at) {
@@ -185,6 +187,7 @@ function newsLink(n) {
   if (n.ref_type === "instrument") return `data-href="#/instruments${n.ref_id ? `/${n.ref_id}` : ""}"`;
   if (n.ref_type === "calibration") return `data-href="#/instruments/c${n.ref_id}"`;
   if (n.ref_type === "loss") return `data-href="#/losses/${n.ref_id}"`;
+  if (n.ref_type === "ringi") return `data-href="#/ringi/${n.ref_id}"`;
   return { record: `data-record="${n.ref_id}"`, equipment: `data-eq="${n.ref_id}"`, rule: `data-rule="${n.ref_id}"`, part: `data-part="${n.ref_id}"` }[n.ref_type] || "";
 }
 
@@ -895,6 +898,632 @@ function suggestLoss(recId, d) {
     <p class="muted">設備・日付・停止時間・内容を入れた状態でロスの入力画面を開きます。配置人数・品名などを足して保存してください。</p>`, `
     <button type="button" class="btn" data-close>登録しない</button><button type="submit" class="btn primary">ロスに登録</button>`);
   $("#modal-form").onsubmit = e => { e.preventDefault(); openLossForm(null, preset); };
+}
+
+/* ================================================================ 稟議（稟議書関連書類。ルールは ringi.py、様式の印刷は /print/ringi） */
+const ringiState = { tab: "list", status: "active", q: "" };
+let ringiMeta = null;
+async function loadRingiMeta(force) { if (force || !ringiMeta) ringiMeta = await api("/ringi/meta"); return ringiMeta; }
+const RINGI_ST_CLASS = { 起案中: "unknown", 回議中: "soon", 再検討: "soon", 決裁済: "ok", 発注済: "ok", 検収完了: "none", 否認: "over", 取下げ: "none" };
+const RINGI_ACTIVE = ["起案中", "回議中", "再検討", "決裁済", "発注済"];
+const ringiBadge = s => `<span class="lv ${RINGI_ST_CLASS[s] || "unknown"}">${h(s || "起案中")}</span>`;
+const ringiNoText = r => (r.ringi_no ? `稟第${r.ringi_no}号` : "");
+const ringiNo = r => (r.ringi_no ? h(ringiNoText(r)) : `<span class="muted">番号なし</span>`);
+const senYen = v => (v == null ? "" : `${Math.round(v / 1000).toLocaleString("ja-JP")}千円`);
+const RINGI_NEED = { required: ["必要", "over"], conditional: ["機器・装置の場合必要", "soon"], optional: ["任意", "unknown"], none: ["不要", "none"], after: ["決裁後", "unknown"] };
+function ringiApproval(amount, bt) {
+  const lim = ringiMeta.approval_limits[bt];
+  if (amount == null || !lim) return null;
+  for (const [who, l] of lim) if (l == null || amount <= l) return who;
+  return null;
+}
+const radioGroup = (name, opts, cur) => `<div class="radio-row">${opts.map(o => `<label class="check"><input type="radio" name="${name}" value="${h(o)}" ${o === cur ? "checked" : ""}> ${h(o)}</label>`).join("")}</div>`;
+
+async function renderRingi(arg) {
+  if (["list", "capex", "rules"].includes(arg)) { ringiState.tab = arg; arg = null; }
+  await loadRingiMeta(true);
+  if (arg && /^\d+$/.test(arg)) return renderRingiDetail(+arg);
+  const tabs = [["list", "一覧"], ["capex", "投資区分の判定"], ["rules", "決まり・必要書類"]];
+  view.innerHTML = `
+    <div class="tabs-row">
+      <nav class="tabs">${tabs.map(([k, l]) => `<a href="#/ringi/${k}" data-tab="${k}" class="${k === ringiState.tab ? "on" : ""}">${l}</a>`).join("")}</nav>
+      <div class="tabs-actions">
+        <button class="btn" id="rg-company" title="注文書・検収書類・契約書に入れる会社名・工場長・FAXなど">自社情報</button>
+        <button class="btn" id="rg-blank" title="手書き用の白紙の様式">白紙の様式</button>
+      </div>
+    </div>
+    ${ringiMeta.template_ok ? "" : `<p class="err">Excel 出力のひな形（templates/ringi_template.xlsx）がありません。python ringi.py --make-template で作ってください。</p>`}
+    <div id="rg-body"></div>`;
+  $("#rg-company").addEventListener("click", openRingiCompany);
+  $("#rg-blank").addEventListener("click", () => openRingiOutput(null));
+  const el = $("#rg-body");
+  if (ringiState.tab === "capex") {
+    el.innerHTML = `<div class="card"><div class="capex-text">${ringiMeta.capex_text.map(t => `<p>${h(t)}</p>`).join("")}</div><div id="capex-box"></div></div>`;
+    drawCapex($("#capex-box"), { amount: null });
+  } else if (ringiState.tab === "rules") drawRingiRules(el);
+  else await drawRingiList(el);
+}
+
+async function drawRingiList(el) {
+  const st = ringiState.status;
+  const statusQ = st === "active" ? RINGI_ACTIVE.join(",") : st === "open" ? ringiMeta.open_statuses.join(",") : st;
+  const list = await api(`/ringi${statusQ ? `?status=${encodeURIComponent(statusQ)}` : ""}` + areaQS(statusQ ? "&" : "?"));
+  const statusOpts = [["active", "進行中（検収完了・否認・取下げ以外）"], ["open", "決裁待ち"], ["", "すべて"], ...ringiMeta.statuses.map(s => [s, s])];
+  el.innerHTML = `
+    <div class="toolbar">
+      <label class="filters" style="margin:0">状態 <select id="rg-status">${statusOpts.map(([v, l]) => `<option value="${h(v)}" ${v === st ? "selected" : ""}>${h(l)}</option>`).join("")}</select></label>
+      <div class="search"><span>🔍</span><input id="rg-q" type="search" placeholder="件名・稟議番号・相手先・概要・設備で絞り込み" value="${h(ringiState.q)}"></div>
+      <a class="btn" id="rg-ledger" download>一覧をExcel</a>
+      <button class="btn primary lg" id="rg-new">稟議を起案</button>
+    </div>
+    <div class="grid kpi" id="rg-kpi"></div>
+    <div id="rg-table"></div>`;
+  const draw = () => {
+    const words = norm(ringiState.q).toLowerCase().split(/\s+/).filter(Boolean);
+    const hit = list.filter(r => !words.length || (t => words.every(w => t.includes(w)))(norm([r.ringi_no, r.title, r.vendor, r.summary, r.purpose, r.dept,
+      ...r.equipment.map(e => `${e.code || ""} ${e.name}`)].filter(Boolean).join(" ")).toLowerCase()));
+    const open = hit.filter(r => ringiMeta.open_statuses.includes(r.status));
+    const after = hit.filter(r => ["決裁済", "発注済"].includes(r.status));
+    $("#rg-kpi").innerHTML = `
+      <div class="kpi-tile"><div class="kpi-label">表示中</div><div class="kpi-value">${hit.length}<small>件</small></div></div>
+      <div class="kpi-tile"><div class="kpi-label">決裁待ち</div><div class="kpi-value">${open.length}<small>件</small></div></div>
+      <div class="kpi-tile"><div class="kpi-label">発注・検収待ち</div><div class="kpi-value">${after.length}<small>件</small></div></div>
+      <div class="kpi-tile"><div class="kpi-label">投資金額の合計</div><div class="kpi-value">${fmtNum(Math.round(sum(hit, "amount") / 1000))}<small>千円</small></div></div>`;
+    $("#rg-table").innerHTML = hit.length ? `<div class="table-wrap"><table class="list responsive"><thead><tr>
+        <th>稟議番号</th><th>起案日</th><th>件名</th><th class="num">投資金額</th><th>決裁区分</th><th>相手先</th><th>状態</th>
+      </tr></thead><tbody>${hit.map(r => `
+        <tr data-ringi="${r.id}">
+          <td class="nowrap" data-label="稟議番号">${ringiNo(r)}${r.dept_code ? `<div class="muted small">${h(r.dept_code)}</div>` : ""}</td>
+          <td class="nowrap" data-label="起案日">${fmtDate(r.drafted_on)}</td>
+          <td data-label="件名"><strong>${h(r.title)}</strong>${r.disposal ? ' <span class="lv unknown">除却</span>' : ""}
+            <div class="muted small">${[r.purpose, r.invest_class, ...r.equipment.map(e => [e.code, e.name].filter(Boolean).join(" "))].filter(Boolean).map(h).join("・")}</div></td>
+          <td class="num nowrap" data-label="投資金額">${senYen(r.amount)}<div class="muted small">${h(r.budget_type || "")}</div></td>
+          <td class="nowrap" data-label="決裁区分">${h(r.approval_level || "")}</td>
+          <td data-label="相手先">${h(r.vendor || "")}</td>
+          <td class="nowrap" data-label="状態">${ringiBadge(r.status)}${r.decided_on ? `<div class="muted small">決裁 ${fmtDate(r.decided_on)}</div>` : ""}</td>
+        </tr>`).join("")}</tbody></table></div>` : `<p class="empty">${list.length ? "該当する稟議はありません" : "稟議はまだありません。「稟議を起案」から作れます"}</p>`;
+    $$("#rg-table [data-ringi]").forEach(tr => tr.addEventListener("click", () => (location.hash = `#/ringi/${tr.dataset.ringi}`)));
+  };
+  $("#rg-status").addEventListener("change", e => { ringiState.status = e.target.value; drawRingiList(el); });
+  let timer;
+  $("#rg-q").addEventListener("input", e => { clearTimeout(timer); timer = setTimeout(() => { ringiState.q = e.target.value; draw(); }, 200); });
+  $("#rg-ledger").href = `/api/ringi/export.xlsx${statusQ ? `?status=${encodeURIComponent(statusQ)}` : ""}` + areaQS(statusQ ? "&" : "?");
+  $("#rg-new").addEventListener("click", () => openRingiForm(null));
+  draw();
+}
+
+/* 稟議 1 件の画面（書類の一覧・判定・設備・添付・進み具合） */
+async function renderRingiDetail(id) {
+  const [r] = await Promise.all([api(`/ringi/${id}`), loadEquipment()]);
+  $("#page-title").textContent = r.title || "稟議";
+  const docsData = r.docs || {};
+  const filled = k => k === "ringi" || k === "contract_ringi" || Object.values(docsData[k] || {}).some(v => (Array.isArray(v) ? v.some(x => x && (typeof x !== "object" || Object.values(x).some(Boolean))) : v));
+  const fileCount = kind => r.files.filter(f => f.kind === kind).length;
+  const docRow = d => {
+    const [needLabel, cls] = RINGI_NEED[d.need] || ["", "unknown"];
+    const isFile = d.file;
+    const status = isFile ? (fileCount(d.key) ? `<span class="lv ok">添付 ${fileCount(d.key)}件</span>` : d.need === "required" ? `<span class="muted">未添付</span>` : "")
+      : d.key === "ringi" || d.key === "contract_ringi" ? `<span class="muted small">稟議の内容から作ります</span>` : filled(d.key) ? `<span class="lv ok">入力あり</span>` : `<span class="muted small">未入力（稟議の内容で作ります）</span>`;
+    const btns = isFile ? `<button class="btn small" data-attach="${h(d.key)}">添付</button>`
+      : `<button class="btn small" data-doc="${d.key}">入力</button> <button class="btn small" data-print="${d.key}">印刷</button>`;
+    return `<tr class="${d.need === "none" ? "rg-off" : ""}"><td data-label="書類"><strong>${h(d.label)}</strong>${d.reason && d.need !== "none" ? `<div class="muted small">${h(d.reason)}</div>` : ""}</td>
+      <td data-label="要否"><span class="lv ${cls}">${needLabel}</span></td><td data-label="状況">${status}</td><td class="nowrap">${btns}</td></tr>`;
+  };
+  const route = r.route ? ringiMeta.flow[r.route] : null;
+  const nextSteps = {
+    起案中: [["circulate", "回議に回した", "primary"]],
+    回議中: [["decide", "決裁を記録", "primary"], ["rethink", "再検討に戻す", ""]],
+    再検討: [["circulate", "回議に回し直した", "primary"]],
+    決裁済: [["order", "発注を記録", "primary"]],
+    発注済: [["complete", "検収完了を記録", "primary"]],
+  }[r.status] || [];
+  const items = r.items.length ? `<div class="table-wrap"><table class="list plain"><thead><tr><th>摘要</th><th class="num">数量</th><th class="num">単価</th><th class="num">金額</th></tr></thead><tbody>
+      ${r.items.map(i => `<tr><td>${h(i.desc || "")}</td><td class="num">${i.qty != null ? fmtNum(i.qty) + h(i.unit || "") : ""}</td><td class="num">${i.unit_price != null ? fmtNum(i.unit_price) : ""}</td><td class="num">${i.amount != null ? fmtNum(i.amount) : ""}</td></tr>`).join("")}
+      ${r.discount ? `<tr><td colspan="3" class="num">〔値引き〕</td><td class="num">−${fmtNum(r.discount)}</td></tr>` : ""}
+      <tr class="ls-total"><td colspan="3" class="num"><strong>合計（税抜）</strong></td><td class="num"><strong>${fmtNum(r.amount)}円</strong></td></tr></tbody></table></div>` : `<p class="muted">明細なし</p>`;
+  const dd = (label, v) => `<dt>${label}</dt><dd>${v || '<span class="muted">—</span>'}</dd>`;
+  view.innerHTML = `
+    <div class="eq-nav"><a class="back" href="#/ringi">← 稟議一覧へ戻る</a></div>
+    <div class="card rg-head">
+      <div class="rg-head-main">
+        <div class="muted small">${h(r.dept_code ? `（${r.dept_code}）` : "")}${ringiNo(r)}　起案 ${fmtDate(r.drafted_on) || "—"}${r.author ? `・${h(r.author)}` : ""}</div>
+        <h2>${h(r.title)} ${r.disposal ? '<span class="lv unknown">除却</span>' : ""}</h2>
+        <div>${ringiBadge(r.status)} <span class="muted">${h(r.purpose || "目的未選択")}・${senYen(r.amount) || "金額未入力"}・決裁区分 <strong>${h(r.approval_level || "—")}</strong></span></div>
+      </div>
+      <div class="rg-head-actions">
+        ${nextSteps.map(([k, l, c]) => `<button class="btn ${c}" data-step="${k}">${l}</button>`).join("")}
+        <button class="btn" id="rg-edit">稟議書を編集</button>
+        <button class="btn" id="rg-out">印刷・Excel</button>
+      </div>
+    </div>
+    ${r.warnings.length ? `<div class="rg-warn">${r.warnings.map(([lv, t]) => `<p class="${lv}">${lv === "warn" ? "⚠" : "ℹ"} ${h(t)}</p>`).join("")}</div>` : ""}
+    <div class="section-title"><h2>書類</h2><span class="muted small">提出資料チェックシート（目的「${h(r.purpose || "未選択")}」）と契約書の条件から判定</span></div>
+    <div class="table-wrap"><table class="list responsive plain rg-docs"><thead><tr><th>書類</th><th>要否</th><th>状況</th><th></th></tr></thead>
+      <tbody>${r.required_docs.map(docRow).join("")}</tbody></table></div>
+    <div class="grid cols-2" style="margin-top:14px">
+      <div class="card"><h3>稟議書の内容</h3><dl class="info">
+        ${dd("起案部署", h([r.dept, r.plant ? `${r.plant}工場` : ""].filter(Boolean).join(" ／ ")))}
+        ${dd("予算", h([r.budget_type, r.budget_type === "予算内" && r.budget_month ? fmtMonth(r.budget_month) : "", r.budget_type === "予算内" && r.budget_amount ? `${fmtNum(r.budget_amount)}千円` : ""].filter(Boolean).join("　")))}
+        ${dd("投資区分", h(r.invest_class || "") + (r.capex?.result ? ` <span class="muted small">（判定: ${h(r.capex.result)}）</span>` : ""))}
+        ${dd("相手先", h(r.vendor || ""))}
+        ${dd("納入日・検収予定", h([fmtDate(r.delivery_date), r.acceptance_month ? `検収 ${fmtMonth(r.acceptance_month)}` : ""].filter(Boolean).join("　")))}
+        ${dd("支払条件", h([r.payment, r.payment_note].filter(Boolean).join("　")))}
+        ${dd("契約書", h([r.contract_required, r.contract_required === "要" ? [r.machine_contract ? "機械製造" : "", r.nda_required ? "秘密保持" : ""].filter(Boolean).join("・") : ""].filter(Boolean).join("　")) + (r.contract_suggest && r.contract_required !== "要" ? ' <span class="lv soon">要の可能性</span>' : ""))}
+        ${dd("実施後の報告", h(r.report_required || ""))}
+        ${dd("概要", `<span class="pre">${h(r.summary || "")}</span>`)}
+        ${dd("回議部署", h(r.circulation.map(c => [c.dept, c.date ? fmtDate(c.date).slice(5) : ""].filter(Boolean).join(" ")).join("、")))}
+        ${dd("決裁", h([fmtDate(r.decided_on), r.decision_no ? `決裁番号 ${r.decision_no}` : "", r.decision_result].filter(Boolean).join("　")))}
+        ${dd("総務登録№", h([r.registration_no, fmtDate(r.registered_on)].filter(Boolean).join("　")))}
+        ${r.note ? dd("メモ", `<span class="pre">${h(r.note)}</span>`) : ""}
+      </dl></div>
+      <div class="card"><h3>決裁区分・回付の流れ</h3>
+        <p style="font-size:20px;margin:4px 0"><strong>${h(r.approval_level || "—")}</strong> <span class="muted small">${h(r.budget_type || "予算内外未選択")}・${senYen(r.amount) || "金額未入力"}</span></p>
+        <p class="muted small">決裁上申の不要欄（／）：${h(r.skip_stamps_effective.map(k => (ringiMeta.stamps.find(s => s[0] === k) || [k, k])[1]).join("・") || "なし")}</p>
+        ${route ? `<p class="muted small" style="margin-top:10px">一般稟議フロー（${r.route === 1 ? "1）予算内100万円以下" : "2）予算内100万円超・予算外20万円超"}</p>
+          <ol class="rg-flow">${route.map(([who, what]) => `<li><strong>${h(who)}</strong>${what ? `<span class="muted small">　${h(what)}</span>` : ""}</li>`).join("")}</ol>`
+          : `<p class="muted">予算内外と金額を入れると回付の流れが出ます</p>`}
+      </div>
+    </div>
+    <div class="section-title"><h2>明細</h2></div>${items}
+    <div class="section-title"><h2>設備（${r.equipment.length}台）</h2><span class="muted small">検収完了にすると、設備ごとに作業記録（工事）を作ります</span></div>
+    ${r.equipment.length ? `<div class="rg-eqs">${r.equipment.map(e => `<div class="rg-eq"><a href="#/equipment/${e.id}">${h([e.code, e.name].filter(Boolean).join(" "))}</a> <span class="muted small">${h(e.area || "")}</span>
+        ${e.record_id ? `<button class="btn small" data-record="${e.record_id}">作業記録</button>` : ""}</div>`).join("")}</div>` : `<p class="muted">紐づけた設備はありません（「稟議書を編集」で選べます）</p>`}
+    <div class="section-title"><h2>添付（見積書・図面など ${r.files.length}件）</h2>
+      <div><select id="rg-file-kind">${ringiMeta.file_kinds.map(k => `<option>${h(k)}</option>`).join("")}</select> <button class="btn small" id="rg-file-add">ファイルを追加</button></div></div>
+    ${r.files.length ? `<div class="rf-list">${r.files.map(f => fileChip(`［${f.kind || "その他"}］${f.name}`, f.size, `/record-files/${f.file}`, `data-rgf="${f.id}"`)).join("")}</div>` : `<p class="muted">PDF・写真を添付できます（1ファイル30MBまで）</p>`}
+    <div style="margin-top:24px"><button class="btn danger" id="rg-del">この稟議を削除</button></div>`;
+  $("#rg-edit").addEventListener("click", () => openRingiForm(r));
+  $("#rg-out").addEventListener("click", () => openRingiOutput(r));
+  $$("[data-step]").forEach(b => b.addEventListener("click", () => openRingiStep(r, b.dataset.step)));
+  $$("[data-doc]").forEach(b => b.addEventListener("click", () => (["ringi", "contract_ringi"].includes(b.dataset.doc) ? openRingiForm(r) : openRingiDoc(r, b.dataset.doc))));
+  $$("[data-print]").forEach(b => b.addEventListener("click", () => window.open(`/print/ringi/${r.id}?docs=${b.dataset.print}`, "_blank")));
+  const upload = kind => {
+    const inp = document.createElement("input");
+    inp.type = "file"; inp.multiple = true;
+    inp.accept = "application/pdf,.pdf,image/jpeg,.jpg,.jpeg,image/png,.png";
+    inp.onchange = async () => {
+      const fd = new FormData();
+      [...inp.files].forEach(f => fd.append("file", f));
+      fd.append("kind", kind);
+      try { await api(`/ringi/${r.id}/files`, { method: "POST", body: fd }); toast("添付しました"); router(); } catch (ex) { toast(ex.message); }
+    };
+    inp.click();
+  };
+  $$("[data-attach]").forEach(b => b.addEventListener("click", () => upload(b.dataset.attach)));
+  $("#rg-file-add").addEventListener("click", () => upload($("#rg-file-kind").value));
+  $$("[data-rgf]").forEach(b => b.addEventListener("click", async () => {
+    if (!confirm("この添付ファイルを外しますか？")) return;
+    try { await api(`/ringi-files/${b.dataset.rgf}`, { method: "DELETE" }); router(); } catch (ex) { toast(ex.message); }
+  }));
+  $("#rg-del").addEventListener("click", async () => {
+    if (!confirm(`この稟議を削除しますか？${r.equipment.some(e => e.record_id) ? "\n（作った作業記録は設備の履歴として残ります）" : ""}`)) return;
+    try { await api(`/ringi/${r.id}`, { method: "DELETE" }); toast("削除しました"); location.hash = "#/ringi"; } catch (ex) { toast(ex.message); }
+  });
+  bindRowClicks();
+}
+
+/* 稟議書（一般稟議書・契約稟議書の項目）の入力。r が null なら起案。preset は設備の画面から開いたときなど */
+async function openRingiForm(r, preset = {}) {
+  await Promise.all([loadRingiMeta(), loadEquipment()]);
+  const m = ringiMeta;
+  const x = r ? structuredClone(r) : {
+    status: "起案中", drafted_on: state.meta.today, plant: m.company.plant, report_required: "不要", budget_type: "予算内",
+    contract_required: "不要", machine_contract: 1, attachments: "有", items: [{}, {}], circulation: [], equipment: [], ...preset,
+  };
+  if (!x.items.length) x.items = [{}];
+  const eqIds = new Set((x.equipment || []).map(e => e.id).concat(preset.equipment_ids || []));
+  let stampsTouched = x.skip_stamps != null;
+  let capex = x.capex || null;
+  const txt = (name, label, attrs = "") => `<label class="field"><span>${label}</span><input name="${name}" value="${h(x[name] ?? "")}" ${attrs}></label>`;
+  const sel = (name, label, vals, blank = "—") => `<label class="field"><span>${label}</span><select name="${name}"><option value="">${blank}</option>${optList(vals, x[name])}</select></label>`;
+  const dl = (id, vals) => `<datalist id="${id}">${vals.map(v => `<option value="${h(v)}">`).join("")}</datalist>`;
+  const circ = [...x.circulation, {}, {}, {}].slice(0, 3);
+  openModal(r ? `稟議書の編集（${ringiNoText(r) || r.title}）` : "稟議を起案", `
+    <div class="form-grid">
+      <h3 class="form-sec full">起案</h3>
+      <div class="form-grid three full">
+        ${txt("dept_code", "起案部署番号", 'list="rg-dl-code" placeholder="（　）稟第…の（　）"')}${txt("ringi_no", "稟議番号（稟第 ○－○ 号）", 'placeholder="7-12"')}
+        <label class="field"><span>起案年月日</span><input type="date" name="drafted_on" value="${h(x.drafted_on || "")}"></label>
+        ${txt("plant", "工場（○○工場）", 'list="rg-dl-plant"')}${txt("dept", "起案部署名", 'list="rg-dl-dept"')}
+        ${sel("status", "状態", m.statuses, "起案中")}
+      </div>
+      <label class="field full"><span>件名<em class="req">*</em></span><input name="title" value="${h(x.title || "")}" required></label>
+      <div class="field"><span>１．目的</span>${radioGroup("purpose", m.purposes, x.purpose)}<span class="hint" id="rf-purpose-note"></span></div>
+      <div class="field"><span>実施後の報告</span>${radioGroup("report_required", ["要", "不要"], x.report_required)}
+        <label class="check" style="margin-top:6px"><input type="checkbox" name="disposal" ${x.disposal ? "checked" : ""}> 除却稟議（一般稟議書【除却】）</label></div>
+      <label class="field full"><span>２．概要 <em class="hint" style="font-weight:400">（様式は 3 行。長いときは目論見書・添付に）</em></span><textarea name="summary" rows="3">${h(x.summary || "")}</textarea></label>
+
+      <h3 class="form-sec full">予算・金額</h3>
+      <div class="field"><span>予算内・予算外</span>${radioGroup("budget_type", ["予算内", "予算外"], x.budget_type)}</div>
+      <div class="form-grid full" style="grid-column:auto">
+        <label class="field"><span>予算月（予算内）</span><input type="month" name="budget_month" value="${h(x.budget_month || "")}"></label>
+        <label class="field"><span>予算金額（千円）</span><input type="number" name="budget_amount" min="0" value="${h(x.budget_amount ?? "")}" inputmode="numeric"></label>
+      </div>
+      <div class="field full"><span>明細（摘要・数量・単価・金額。税抜。数量×単価で金額を出します）</span>
+        <div class="table-wrap"><table class="rg-items"><thead><tr><th>摘要</th><th style="width:80px">数量</th><th style="width:60px">単位</th><th style="width:120px">単価(円)</th><th style="width:130px">金額(円)</th><th style="width:34px"></th></tr></thead><tbody id="rg-items"></tbody></table></div>
+        <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:6px"><button type="button" class="btn small" id="rg-item-add">行を追加</button>
+          <label class="nowrap">値引き(円) <input type="number" name="discount" min="0" value="${h(x.discount ?? "")}" style="width:120px" inputmode="numeric"></label>
+          <span>合計 <strong id="rg-total">—</strong></span><span>決裁区分 <strong id="rg-level">—</strong></span></div>
+        <span class="hint">様式の明細は 4 行です。5 行以上は印刷で「その他 ○件（明細は見積書のとおり）」にまとめます</span></div>
+      <div class="field"><span>５．投資区分</span>${radioGroup("invest_class", m.invest_classes, x.invest_class)}</div>
+      <div class="field"><span>支払条件</span>${radioGroup("payment", m.payments, x.payment)}<input name="payment_note" value="${h(x.payment_note || "")}" placeholder="支払いの詳細（任意）" style="margin-top:6px"></div>
+      <details class="full rg-capex-det"><summary>資本的支出か修繕費か判定する（経理部「資本的支出と修繕費の区分」のフロー）</summary><div id="rg-capex"></div></details>
+
+      <h3 class="form-sec full">相手先・納期</h3>
+      ${txt("vendor", "４．相手先", 'list="rg-dl-vendor"')}
+      <label class="field"><span>６．納入日（納期）</span><input type="date" name="delivery_date" value="${h(x.delivery_date || "")}"></label>
+      <label class="field"><span>７．検収予定月</span><input type="month" name="acceptance_month" value="${h(x.acceptance_month || "")}"></label>
+
+      <h3 class="form-sec full">契約書</h3>
+      <div class="field"><span>契約書</span>${radioGroup("contract_required", ["要", "不要"], x.contract_required)}<span class="hint" id="rg-contract-hint"></span></div>
+      <div class="field"><span>条件</span>
+        <label class="check"><input type="checkbox" name="custom_spec" ${x.custom_spec ? "checked" : ""}> 特注仕様・開発機</label>
+        <label class="check"><input type="checkbox" name="machine_contract" ${x.machine_contract ? "checked" : ""}> 機械製造契約書を作る</label>
+        <label class="check"><input type="checkbox" name="nda_required" ${x.nda_required ? "checked" : ""}> 秘密保持契約書を作る（新規契約で特注・開発機、図面・処方・能力等の社内機密）</label></div>
+
+      <h3 class="form-sec full">設備 <em class="hint" style="font-weight:400">（検収完了にすると設備ごとに作業記録を作ります）</em></h3>
+      <div class="field full"><div class="rg-eq-chips" id="rg-eq-chips"></div>
+        <select id="rg-eq-add"><option value="">設備を追加…</option>${equipmentOptions(e => e.status !== "廃止", null)}</select></div>
+
+      <h3 class="form-sec full">押印・回議</h3>
+      <div class="field full"><span>決裁上申の不要欄（／を付ける欄）<em class="hint" style="font-weight:400" id="rg-stamp-hint"></em></span>
+        <div class="radio-row">${m.stamps.map(([k, l]) => `<label class="check"><input type="checkbox" name="stamp_${k}"> ${h(l)}</label>`).join("")}
+          <button type="button" class="btn small" id="rg-stamp-reset">決裁区分に合わせる</button></div></div>
+      ${circ.map((c, i) => `<label class="field"><span>回議部署 ${i + 1}</span><input name="circ_dept_${i}" value="${h(c.dept || "")}" list="rg-dl-circ"></label>
+        <label class="field"><span>押印の月日</span><input type="date" name="circ_date_${i}" value="${h(c.date || "")}"></label>`).join("")}
+      <label class="field full"><span>意見</span><textarea name="opinion" rows="2">${h(x.opinion || "")}</textarea></label>
+      <div class="field"><span>添付書類</span>${radioGroup("attachments", ["有", "無"], x.attachments)}</div>
+      <label class="field"><span>添付の枚数</span><input type="number" name="attach_pages" min="0" value="${h(x.attach_pages ?? "")}" inputmode="numeric"></label>
+
+      <h3 class="form-sec full">決裁</h3>
+      <div class="form-grid three full">
+        <label class="field"><span>決裁年月日</span><input type="date" name="decided_on" value="${h(x.decided_on || "")}"></label>
+        ${txt("decision_no", "決裁番号")}${sel("decision_result", "決裁内容", m.decisions)}
+        ${txt("registration_no", "総務部 登録№")}<label class="field"><span>登録日</span><input type="date" name="registered_on" value="${h(x.registered_on || "")}"></label>
+      </div>
+      <label class="field full"><span>メモ（書類には出ません）</span><textarea name="note" rows="2">${h(x.note || "")}</textarea></label>
+    </div>
+    ${dl("rg-dl-code", m.dept_codes)}${dl("rg-dl-plant", m.plants)}${dl("rg-dl-dept", m.depts)}${dl("rg-dl-vendor", m.vendors)}${dl("rg-dl-circ", m.circ_depts)}
+    <p class="err" id="form-err" hidden></p>`, `
+    <button type="button" class="btn" data-close>キャンセル</button><button type="submit" class="btn primary">保存</button>`);
+  modal.classList.add("wide");
+  const form = $("#modal-form");
+  const radio = n => form.querySelector(`input[name="${n}"]:checked`)?.value || "";
+  /* 明細 */
+  const items = x.items.map(i => ({ ...i }));
+  const numOf = v => (v === "" || v == null || isNaN(+String(v).replace(/,/g, "")) ? null : +String(v).replace(/,/g, ""));
+  const itemAmount = i => (numOf(i.qty) != null && numOf(i.unit_price) != null ? Math.round(numOf(i.qty) * numOf(i.unit_price)) : numOf(i.amount));
+  const total = () => { const has = items.some(i => itemAmount(i) != null) || numOf(form.elements.discount.value); return has ? items.reduce((a, i) => a + (itemAmount(i) || 0), 0) - (numOf(form.elements.discount.value) || 0) : null; };
+  const drawItems = () => {
+    $("#rg-items").innerHTML = items.map((i, n) => `<tr data-i="${n}">
+      <td><input data-k="desc" value="${h(i.desc ?? "")}"></td><td><input data-k="qty" value="${h(i.qty ?? "")}" inputmode="decimal"></td>
+      <td><input data-k="unit" value="${h(i.unit ?? "")}" placeholder="台"></td><td><input data-k="unit_price" value="${h(i.unit_price ?? "")}" inputmode="numeric"></td>
+      <td><input data-k="amount" value="${h(itemAmount(i) ?? "")}" inputmode="numeric" ${numOf(i.qty) != null && numOf(i.unit_price) != null ? "readonly" : ""}></td>
+      <td><button type="button" class="btn small" data-del="${n}" aria-label="行を削除">✕</button></td></tr>`).join("");
+    $$("#rg-items input").forEach(inp => inp.addEventListener("input", () => {
+      const tr = inp.closest("tr"), it = items[+tr.dataset.i];
+      it[inp.dataset.k] = inp.value;
+      const amt = $('[data-k="amount"]', tr);
+      const auto = numOf(it.qty) != null && numOf(it.unit_price) != null;
+      amt.readOnly = auto;
+      if (auto) { it.amount = itemAmount(it); amt.value = it.amount; }
+      recalc();
+    }));
+    $$("#rg-items [data-del]").forEach(b => b.addEventListener("click", () => { items.splice(+b.dataset.del, 1); if (!items.length) items.push({}); drawItems(); recalc(); }));
+  };
+  /* 決裁区分・契約書の目安・押印欄 */
+  const stampBoxes = () => m.stamps.map(([k]) => form.elements[`stamp_${k}`]);
+  const setStamps = keys => stampBoxes().forEach(b => (b.checked = keys.includes(b.name.slice(6))));
+  const recalc = () => {
+    const t = total(), lv = ringiApproval(t, radio("budget_type"));
+    $("#rg-total").textContent = t == null ? "—" : `${fmtNum(t)}円（${senYen(t)}）`;
+    $("#rg-level").textContent = lv || "—";
+    $("#rg-stamp-hint").textContent = lv ? `　決裁区分「${lv}」の初期値: ${(m.default_skip[lv] || []).map(k => m.stamps.find(s => s[0] === k)[1]).join("・") || "なし"}` : "";
+    if (!stampsTouched) setStamps(m.default_skip[lv] || ["shacho", "blank", "senmu"]);
+    const need = form.elements.custom_spec.checked || (t != null && t >= 5000000);
+    $("#rg-contract-hint").textContent = need ? "特注仕様・開発機、又は500万円以上なので機械製造契約書が必要です" : "";
+    $("#rf-purpose-note").textContent = m.purpose_note[radio("purpose")] || "";
+    if (capexCtl) capexCtl.setAmount(t);
+  };
+  /* 設備 */
+  const drawEq = () => {
+    $("#rg-eq-chips").innerHTML = [...eqIds].map(id => { const e = state.equipment.find(q => q.id == id); return e ? `<span class="chip">${h([e.code, eqTitle(e)].filter(Boolean).join(" "))} <button type="button" data-rmeq="${id}" aria-label="外す">✕</button></span>` : ""; }).join("") || `<span class="hint">なし</span>`;
+    $$("#rg-eq-chips [data-rmeq]").forEach(b => b.addEventListener("click", () => { eqIds.delete(+b.dataset.rmeq); drawEq(); }));
+  };
+  $("#rg-eq-add").addEventListener("change", e => { if (e.target.value) { eqIds.add(+e.target.value); e.target.value = ""; drawEq(); } });
+  stampBoxes().forEach(b => b.addEventListener("change", () => (stampsTouched = true)));
+  $("#rg-stamp-reset").addEventListener("click", () => { stampsTouched = false; recalc(); });
+  if (stampsTouched) setStamps(x.skip_stamps);
+  $("#rg-item-add").addEventListener("click", () => { items.push({}); drawItems(); });
+  form.elements.discount.addEventListener("input", recalc);
+  $$('input[name="budget_type"], input[name="purpose"]', form).forEach(i => i.addEventListener("change", recalc));
+  form.elements.custom_spec.addEventListener("change", recalc);
+  const capexCtl = drawCapex($("#rg-capex"), { amount: total(), answers: capex?.answers || {}, onPick: res => {
+    capex = res;
+    const cls = res.result === "資本的支出" ? "固定資産" : "修繕費";
+    const inp = form.querySelector(`input[name="invest_class"][value="${cls}"]`);
+    if (inp) inp.checked = true;
+    toast(`投資区分を「${cls}」にしました`);
+  } });
+  drawItems(); drawEq(); recalc();
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const err = $("#form-err");
+    const fd = Object.fromEntries(new FormData(form));
+    if (!fd.title?.trim()) { err.textContent = "件名は必須です"; err.hidden = false; form.elements.title.focus(); return; }
+    const data = {};
+    ["dept_code", "ringi_no", "drafted_on", "plant", "dept", "status", "title", "summary", "budget_month", "budget_amount", "discount",
+      "payment_note", "vendor", "delivery_date", "acceptance_month", "opinion", "attach_pages", "decided_on", "decision_no", "decision_result",
+      "registration_no", "registered_on", "note"].forEach(k => (data[k] = fd[k] ?? ""));
+    ["purpose", "report_required", "budget_type", "invest_class", "payment", "contract_required", "attachments"].forEach(k => (data[k] = radio(k)));
+    ["disposal", "custom_spec", "machine_contract", "nda_required"].forEach(k => (data[k] = form.elements[k].checked ? 1 : 0));
+    data.status ||= "起案中";
+    data.items = items.map(i => ({ ...i, amount: itemAmount(i) }));
+    data.circulation = [0, 1, 2].map(i => ({ dept: fd[`circ_dept_${i}`], date: fd[`circ_date_${i}`] }));
+    data.skip_stamps = stampsTouched ? stampBoxes().filter(b => b.checked).map(b => b.name.slice(6)) : null;
+    data.capex = capex;
+    data.equipment_ids = [...eqIds];
+    try {
+      if (r) {
+        const res = await api(`/ringi/${r.id}`, { method: "PUT", body: data });
+        closeModal(); toast(res.records_made ? `保存しました（作業記録を ${res.records_made} 件作りました）` : "保存しました"); router();
+      } else {
+        const res = await api("/ringi", { method: "POST", body: data });
+        closeModal(); toast("起案しました。書類の「入力」「印刷」から作れます"); location.hash = `#/ringi/${res.id}`;
+      }
+    } catch (ex) { err.textContent = ex.message; err.hidden = false; }
+  };
+}
+
+/* 書類ごとの追加項目（空欄は稟議書の内容・自社情報を使う） */
+const RINGI_DOC_FIELDS = {
+  mokuromi: [["created_on", "作成日（空欄なら起案日）", "date"], ["author", "作成者（空欄なら起案者）"], ["env_kind", "環境の種類（目的が「環境」のとき）", "select", ["作業環境", "地球環境"]],
+    ["current", "２．現状と概要（空欄なら稟議書の概要）", "textarea", 4], ["effect", "３．目論見（効果）", "textarea", 8],
+    ["invest_item", "６．投資科目（空欄なら投資区分）", "select", ["固定資産", "修繕費", "消耗品", "経費", "その他"]], ["schedule", "７．納期、工期（空欄なら納入日）"], ["other", "９．その他", "textarea", 2]],
+  env: [["target", "対象物（空欄なら件名）"], ["maker", "メーカー、能力等"], ["place", "設置場所"],
+    ["q1", "1　省エネ、省資源、廃棄物抑制に有効", "check", ["省エネ", "省資源", "廃棄物"]], ["q2", "2　近隣住環境への影響はないか？", "check", ["騒音", "臭気", "該当無し"]],
+    ["q3", "3　法規制等の確認（届出、有資格者、教育訓練は必要か？）", "select", ["該当無し", "該当"]],
+    ["q4", "4　異常時、緊急時に重大な環境影響（汚染、火災など）が発生しないか", "select", ["しない", "する"]],
+    ["q5", "5　使用した際、廃棄物に大きな変化はないか", "select", ["しない", "する"]], ["q6", "6　定期的に監視測定が新たに必要になるか", "select", ["しない", "する"]],
+    ["q7", "7　工事の際に、汚染や騒音の発生はないか", "select", ["なし", "あり"]], ["q8", "8　設備を廃棄する際、油やガスの抜き取りなどが必要か", "select", ["なし", "あり"]],
+    ["q9", "9　新たな廃棄物処理業者の契約が必要か", "select", ["なし", "あり"]], ["significant", "評価結果：著しい環境側面の登録が", "select", ["必要", "不要"]],
+    ["instruction", "対応指示 等", "textarea", 3]],
+  acceptance: [["issued_on", "日付（甲の記名の日付）", "date"], ["delivery_month", "納入予定年月（空欄なら納入日）", "month"],
+    ["completion_month", "検収完了予定年月（空欄なら検収予定月）", "month"], ["attend", "検収立ち会い", "select", ["要", "不要"]]],
+  order: [["ordered_on", "注文日", "date"], ["estimate_date", "御見積書の日付", "date"], ["estimate_no", "見積NO."], ["delivery_month", "納品期日（空欄なら納入日）", "month"],
+    ["place", "納入場所（○○工場の○○。空欄なら工場名）"], ["staff", "担当者名（空欄なら起案者）"], ["rep", "代表者名（空欄なら自社情報）"],
+    ["terms", "支払条件（1 行ずつ。空欄なら自社情報）", "textarea", 3]],
+  completion: [["issued_on", "日付", "date"], ["delivered_on", "納入年月日（空欄なら納入日）", "date"], ["completed_on", "検収完了日", "date"],
+    ["attendee1", "検収立会い者　甲"], ["attendee2", "検収立会い者　甲（2 人目）"], ["vendor_attendee", "検収立会い者　乙"], ["receiver", "取扱仕様書受領者　甲"],
+    ["rows", "項目・計画・実績・差異（5 行まで）", "rows"]],
+  contract: [["machine", "本機械（空欄なら件名）"], ["price", "売買価格（円。空欄なら投資金額）", "number"], ["contract_date", "契約日", "date"],
+    ["court", "管轄裁判所（空欄なら自社情報）"], ["a_address", "甲 住所（空欄なら自社情報）"], ["a_company", "甲 会社名（空欄なら自社情報）"],
+    ["a_rep", "甲 代表者名（生産本部長。空欄なら自社情報）"], ["b_address", "乙 住所"], ["b_company", "乙 会社名（空欄なら相手先）"], ["b_rep", "乙 代表者名"]],
+  nda: [["subject", "委託した「○○」の製作（空欄なら件名）"], ["drawing", "添付図面"], ["drawing_nos", "図番（4 つまで）", "list4"],
+    ["contract_date", "契約日（空欄なら機械製造契約書と同じ）", "date"]],
+};
+function openRingiDoc(r, key) {
+  const v = structuredClone((r.docs || {})[key] || {});
+  const fields = RINGI_DOC_FIELDS[key];
+  const field = ([k, label, type = "text", opt]) => {
+    if (type === "textarea") return `<label class="field full"><span>${h(label)}</span><textarea name="${k}" rows="${opt}">${h(v[k] || "")}</textarea></label>`;
+    if (type === "select") return `<label class="field"><span>${h(label)}</span><select name="${k}"><option value="">—</option>${optList(opt, v[k])}</select></label>`;
+    if (type === "check") return `<div class="field"><span>${h(label)}</span><div class="radio-row">${opt.map(o => `<label class="check"><input type="checkbox" name="${k}" value="${h(o)}" ${(v[k] || []).includes(o) ? "checked" : ""}> ${h(o)}</label>`).join("")}</div></div>`;
+    if (type === "list4") return `<div class="field full"><span>${h(label)}</span><div class="form-grid four">${[0, 1, 2, 3].map(i => `<input name="${k}_${i}" value="${h((v[k] || [])[i] || "")}">`).join("")}</div></div>`;
+    if (type === "rows") {
+      const rowsV = [...(v[k] || []), {}, {}, {}, {}, {}].slice(0, 5);
+      return `<div class="field full"><span>${h(label)}</span><table class="rg-items"><thead><tr><th>項目</th><th>計画</th><th>実績</th><th>差異</th></tr></thead><tbody>
+        ${rowsV.map((x, i) => `<tr>${["item", "plan", "actual", "diff"].map(c => `<td><input name="${k}_${i}_${c}" value="${h(x[c] || "")}"></td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+    }
+    return `<label class="field"><span>${h(label)}</span><input type="${type}" name="${k}" value="${h(v[k] ?? "")}"></label>`;
+  };
+  const guide = key === "mokuromi" && r.purpose ? `<p class="hint full">目的「${h(r.purpose)}」の目論見書に書くこと：${(ringiMeta.mokuromi_guide[r.purpose] || []).map(h).join("　")}</p>` : "";
+  const tax = key === "contract" && r.stamp_tax != null ? `<p class="hint full">収入印紙：${fmtNum(r.stamp_tax)}円（売買価格 ${fmtNum(r.amount)}円）。秘密保持契約書は印紙不要。</p>` : "";
+  const rules = ringiMeta.contract_rules[key] ? `<p class="hint full">取り交わしの条件：${ringiMeta.contract_rules[key].map(h).join("／")}</p>` : "";
+  openModal(`${ringiMeta.docs[key]}（${r.title}）`, `<div class="form-grid">${guide}${tax}${rules}${fields.map(field).join("")}</div><p class="err" id="form-err" hidden></p>`, `
+    <button type="button" class="btn left" id="rd-print">保存して印刷</button>
+    <button type="button" class="btn" data-close>キャンセル</button><button type="submit" class="btn primary">保存</button>`);
+  if (key === "mokuromi" || key === "env" || key === "completion") modal.classList.add("wide");
+  const form = $("#modal-form");
+  const collect = () => {
+    const out = {};
+    fields.forEach(([k, , type = "text"]) => {
+      if (type === "check") out[k] = $$(`input[name="${k}"]:checked`, form).map(i => i.value);
+      else if (type === "list4") out[k] = [0, 1, 2, 3].map(i => form.elements[`${k}_${i}`].value.trim());
+      else if (type === "rows") out[k] = [0, 1, 2, 3, 4].map(i => Object.fromEntries(["item", "plan", "actual", "diff"].map(c => [c, form.elements[`${k}_${i}_${c}`].value.trim()]))).filter(x => Object.values(x).some(Boolean));
+      else out[k] = form.elements[k].value.trim();
+    });
+    return out;
+  };
+  const save = async print => {
+    try {
+      await api(`/ringi/${r.id}`, { method: "PUT", body: { docs: { [key]: collect() } } });
+      closeModal(); toast("保存しました");
+      if (print) window.open(`/print/ringi/${r.id}?docs=${key}`, "_blank");
+      router();
+    } catch (ex) { $("#form-err").textContent = ex.message; $("#form-err").hidden = false; }
+  };
+  form.onsubmit = e => { e.preventDefault(); save(false); };
+  $("#rd-print").addEventListener("click", () => save(true));
+}
+
+/* 進み具合を記録する（回議・決裁・発注・検収完了） */
+function openRingiStep(r, step) {
+  const t = state.meta.today;
+  const put = async (body, msg) => {
+    try {
+      const res = await api(`/ringi/${r.id}`, { method: "PUT", body });
+      closeModal(); toast(res.records_made ? `${msg}（設備の作業記録を ${res.records_made} 件作りました）` : msg); router();
+    } catch (ex) { $("#form-err").textContent = ex.message; $("#form-err").hidden = false; }
+  };
+  const err = `<p class="err" id="form-err" hidden></p>`;
+  const foot = label => `<button type="button" class="btn" data-close>キャンセル</button><button type="submit" class="btn primary">${label}</button>`;
+  const form = () => $("#modal-form");
+  if (step === "circulate" || step === "rethink") {
+    const to = step === "rethink" ? "再検討" : "回議中";
+    openModal(step === "rethink" ? "再検討に戻す" : "回議に回した", `<p>状態を「${to}」にします。${step === "rethink" ? "" : "回議部署と押印の月日は「稟議書を編集」で入れられます。"}</p>${err}`, foot("記録"));
+    form().onsubmit = e => { e.preventDefault(); put({ status: to }, `「${to}」にしました`); };
+  } else if (step === "decide") {
+    openModal("決裁を記録", `<div class="form-grid">
+      <label class="field"><span>決裁年月日</span><input type="date" name="decided_on" value="${h(r.decided_on || t)}"></label>
+      <label class="field"><span>決裁番号</span><input name="decision_no" value="${h(r.decision_no || "")}"></label>
+      <div class="field full"><span>決裁内容</span>${radioGroup("decision_result", ringiMeta.decisions, r.decision_result || "承認")}</div>
+      <label class="field"><span>総務部 登録№</span><input name="registration_no" value="${h(r.registration_no || "")}"></label>
+      <label class="field"><span>登録日</span><input type="date" name="registered_on" value="${h(r.registered_on || "")}"></label>
+      <p class="hint full">承認・修正承認なら「決裁済」、否認なら「否認」になります。${r.contract_required === "要" ? "契約書は発注前に取り交わしてください。" : ""}</p></div>${err}`, foot("記録"));
+    form().onsubmit = e => {
+      e.preventDefault();
+      const f = form(), res = f.querySelector('input[name="decision_result"]:checked')?.value || "承認";
+      put({ decided_on: f.decided_on.value, decision_no: f.decision_no.value, decision_result: res, registration_no: f.registration_no.value,
+        registered_on: f.registered_on.value, status: res === "否認" ? "否認" : "決裁済" }, res === "否認" ? "否認を記録しました" : "決裁を記録しました");
+    };
+  } else if (step === "order") {
+    const o = r.docs.order || {};
+    openModal("発注を記録", `<div class="form-grid">
+      <label class="field"><span>注文日</span><input type="date" name="ordered_on" value="${h(o.ordered_on || t)}"></label>
+      <label class="field"><span>御見積書の日付</span><input type="date" name="estimate_date" value="${h(o.estimate_date || "")}"></label>
+      <label class="field"><span>見積NO.</span><input name="estimate_no" value="${h(o.estimate_no || "")}"></label>
+      <label class="check full"><input type="checkbox" name="print" checked> 注文書を印刷する</label></div>${err}`, foot("記録"));
+    form().onsubmit = e => {
+      e.preventDefault();
+      const f = form();
+      if (f.print.checked) window.open(`/print/ringi/${r.id}?docs=order`, "_blank");
+      put({ status: "発注済", docs: { order: { ...o, ordered_on: f.ordered_on.value, estimate_date: f.estimate_date.value, estimate_no: f.estimate_no.value } } }, "発注を記録しました");
+    };
+  } else if (step === "complete") {
+    const c = r.docs.completion || {};
+    openModal("検収完了を記録", `<div class="form-grid">
+      <label class="field"><span>検収完了日</span><input type="date" name="completed_on" value="${h(c.completed_on || t)}"></label>
+      <label class="field"><span>納入年月日</span><input type="date" name="delivered_on" value="${h(c.delivered_on || r.delivery_date || "")}"></label>
+      <label class="field"><span>検収立会い者（甲）</span><input name="attendee1" value="${h(c.attendee1 || currentUser())}" list="author-list"></label>
+      <label class="check full"><input type="checkbox" name="print" checked> 検収完了書を印刷する</label>
+      <p class="hint full">${r.equipment.length ? `紐づけた設備 ${r.equipment.length} 台に作業記録（工事・検収完了日）を作ります。` : "設備を紐づけていないので、作業記録は作りません。"}</p></div>${err}`, foot("記録"));
+    form().onsubmit = e => {
+      e.preventDefault();
+      const f = form();
+      if (f.print.checked) window.open(`/print/ringi/${r.id}?docs=completion`, "_blank");
+      put({ status: "検収完了", docs: { completion: { ...c, completed_on: f.completed_on.value, delivered_on: f.delivered_on.value, attendee1: f.attendee1.value } } }, "検収完了を記録しました");
+    };
+  }
+}
+
+/* 印刷・Excel（書類を選ぶ）。r が null なら白紙の様式 */
+function openRingiOutput(r) {
+  const def = r ? r.default_docs : ["ringi", "mokuromi", "env", "acceptance"];
+  const need = r ? Object.fromEntries(r.required_docs.map(d => [d.key, d.need])) : {};
+  openModal(r ? "書類を印刷・Excel 出力" : "白紙の様式", `
+    <p class="hint">${r ? "チェックした書類をまとめて出します（最初は、いま要る書類にチェック）。押印は印刷した紙で行ってください。" : "手書き用の白紙です。"}</p>
+    <div class="rg-out-list">${ringiMeta.doc_order.map(k => `<label class="check"><input type="checkbox" value="${k}" ${def.includes(k) ? "checked" : ""}> ${h(ringiMeta.docs[k])}
+      ${need[k] ? `<span class="lv ${(RINGI_NEED[need[k]] || [])[1] || "unknown"}" style="margin-left:6px">${(RINGI_NEED[need[k]] || [""])[0]}</span>` : ""}</label>`).join("")}</div>
+    <p class="hint">Excel は元の様式（稟議書関連書類.xls）のひな形に書き込みます。丸囲みは〔 〕で表します。</p>`, `
+    <button type="button" class="btn" data-close>閉じる</button><a class="btn" id="ro-xlsx" download>Excel</a><button type="button" class="btn primary" id="ro-print">印刷</button>`);
+  const picked = () => $$(".rg-out-list input:checked").map(i => i.value).join(",");
+  const upd = () => { $("#ro-xlsx").href = r ? `/api/ringi/${r.id}/export.xlsx?docs=${picked()}` : `/api/ringi/blank.xlsx?docs=${picked()}`; };
+  $$(".rg-out-list input").forEach(i => i.addEventListener("change", upd));
+  upd();
+  $("#ro-xlsx").addEventListener("click", e => { if (!picked()) { e.preventDefault(); toast("書類を選んでください"); } });
+  $("#ro-print").addEventListener("click", () => {
+    if (!picked()) return toast("書類を選んでください");
+    window.open(r ? `/print/ringi/${r.id}?docs=${picked()}` : `/print/ringi/blank?docs=${picked()}`, "_blank");
+  });
+}
+
+function openRingiCompany() {
+  const co = ringiMeta.company;
+  openModal("自社情報（書類に入れる会社・工場の情報）", `<div class="form-grid">
+    ${ringiMeta.company_labels.map(([k, l]) => k === "order_terms" ? `<label class="field full"><span>${h(l)}</span><textarea name="${k}" rows="3">${h(co[k] || "")}</textarea></label>`
+      : `<label class="field"><span>${h(l)}</span><input name="${k}" value="${h(co[k] || "")}"></label>`).join("")}</div><p class="err" id="form-err" hidden></p>`, `
+    <button type="button" class="btn" data-close>キャンセル</button><button type="submit" class="btn primary">保存</button>`);
+  $("#modal-form").onsubmit = async e => {
+    e.preventDefault();
+    try { await api("/ringi/company", { method: "PUT", body: Object.fromEntries(new FormData($("#modal-form"))) }); closeModal(); toast("保存しました"); router(); }
+    catch (ex) { $("#form-err").textContent = ex.message; $("#form-err").hidden = false; }
+  };
+}
+
+/* 資本的支出か修繕費かの判定（参考資料シートのフロー）。el に描く。onPick があれば結論を投資区分に反映するボタンを出す */
+function drawCapex(el, opts = {}) {
+  const steps = ringiMeta.capex_steps;
+  const answers = { ...(opts.answers || {}) };
+  let amount = opts.amount ?? null;
+  const judge = () => {
+    const path = [];
+    for (const s of steps) {
+      let a = answers[s.key];
+      if (s.auto && amount != null) a = amount < s.auto[1] ? "yes" : "no";
+      if (a !== "yes" && a !== "no") return { result: null, path, next: s.key };
+      path.push({ key: s.key, answer: a });
+      if (a === "yes") return { result: s.yes, path, ref: s.ref };
+      if (s.no) return { result: s.no, path, ref: s.ref };
+    }
+    return { result: null, path };
+  };
+  const draw = () => {
+    const j = judge();
+    const done = new Map(j.path.map(p => [p.key, p.answer]));
+    const shown = steps.filter(s => done.has(s.key) || s.key === j.next);
+    el.innerHTML = `
+      <div class="capex-amount"><label>一の修理・改良に要した費用（円） <input type="number" id="cx-amount" min="0" value="${h(amount ?? "")}" inputmode="numeric" style="width:160px"></label>
+        <span class="hint">金額を入れると 20万円・60万円の質問は自動で答えます</span></div>
+      <ol class="capex-steps">${shown.map(s => {
+        const a = done.get(s.key), auto = s.auto && amount != null;
+        return `<li class="${a ? "answered" : "current"}"><div><strong>${h(s.q)}</strong> <span class="muted small">（${h(s.ref)}）</span></div>
+          <div class="muted small">${h(s.hint || "")}</div>
+          <div class="capex-btns">${auto ? `<span class="lv unknown">金額から自動：${a === "yes" ? "YES" : "NO"}</span>`
+            : `<button type="button" class="btn small ${a === "yes" ? "primary" : ""}" data-cx="${s.key}" data-a="yes">YES</button>
+               <button type="button" class="btn small ${a === "no" ? "primary" : ""}" data-cx="${s.key}" data-a="no">NO</button>`}</div></li>`;
+      }).join("")}</ol>
+      ${j.result ? `<div class="capex-result ${j.result === "資本的支出" ? "capex" : "repair"}">結論：<strong>${h(j.result)}</strong>${j.result === "資本的支出" ? "（固定資産）" : ""} <span class="muted small">${h(j.ref || "")}</span>
+        ${opts.onPick ? `<button type="button" class="btn small primary" id="cx-pick">投資区分に反映</button>` : ""}</div>
+        <p class="hint">判断に迷う場合は、事前に経理部に相談してください。</p>` : ""}
+      <button type="button" class="btn small" id="cx-reset">最初からやり直す</button>`;
+    $$("[data-cx]", el).forEach(b => b.addEventListener("click", () => {
+      answers[b.dataset.cx] = b.dataset.a;
+      const idx = steps.findIndex(s => s.key === b.dataset.cx);  // 答えを変えたら、その先の答えは消す
+      steps.slice(idx + 1).forEach(s => delete answers[s.key]);
+      draw();
+    }));
+    $("#cx-amount", el).addEventListener("change", e => { amount = e.target.value === "" ? null : +e.target.value; draw(); });
+    $("#cx-reset", el).addEventListener("click", () => { Object.keys(answers).forEach(k => delete answers[k]); draw(); });
+    $("#cx-pick", el)?.addEventListener("click", () => opts.onPick({ answers: { ...answers }, result: j.result, amount }));
+  };
+  draw();
+  return { setAmount: v => { if (v !== amount) { amount = v; draw(); } } };
+}
+
+function drawRingiRules(el) {
+  const m = ringiMeta;
+  const colLabel = k => m.docs[k] || k;
+  el.innerHTML = `
+    <div class="grid cols-2">
+      <div class="card"><h3>起案が要る案件</h3>
+        <p>予算内外を問わず<strong>資産扱いとなる20万円以上</strong>の案件は、一般稟議書の起案が必要。<br>（但し、予算内で資産とならない50万円以下の案件は起案の必要はない）</p>
+        <p class="muted small">※予算内・外：500万以上の場合は起案部署が生産本部長へ説明、決裁伺い必要。遠方（関西BF・九州BF等）は電話・メール等で事前連絡。<br>
+          ※一件の支払が1千万円超の場合は、決裁承認後速やかに支払予定通知書を経理部長へ提出。</p>
+        <h3 style="margin-top:14px">経費・設備予算 決裁権限範囲</h3>
+        <div class="table-wrap"><table class="list plain"><thead><tr><th>決裁者</th><th>予算内</th><th>予算外（予算内の基準額の5分の1）</th></tr></thead><tbody>
+          ${m.approval_table.map(([a, b, c]) => `<tr><td class="nowrap">${h(a)}</td><td>${h(b)}</td><td>${h(c)}</td></tr>`).join("")}</tbody></table></div>
+      </div>
+      <div class="card"><h3>一般稟議フロー</h3>
+        ${[1, 2].map(n => `<p style="margin:8px 0 2px"><strong>${n === 1 ? "（1）予算内100万円以下" : "（2）予算内100万円超・予算外20万円超"}</strong></p>
+          <ol class="rg-flow">${m.flow[n].map(([who, what]) => `<li><strong>${h(who)}</strong>${what ? `<span class="muted small">　${h(what)}</span>` : ""}</li>`).join("")}</ol>`).join("")}
+      </div>
+    </div>
+    <div class="section-title"><h2>稟議書添付必要資料（提出資料チェックシート）</h2><span class="muted small">○ 必要　△ 機器、装置の場合必要　－ 不要。投資の回収、償却目安は２年</span></div>
+    <div class="table-wrap"><table class="list plain"><thead><tr><th>目的</th>${m.check_cols.map(k => `<th class="c">${h(colLabel(k))}</th>`).join("")}<th>内容</th><th>目論見書に書くこと</th></tr></thead><tbody>
+      ${m.check_sheet.map(([p, marks]) => { const key = p === "修繕・消耗" ? "修繕" : p; return `<tr><td class="nowrap"><strong>${h(p)}</strong></td>
+        ${[...marks].map(c => `<td class="c">${c === "任" ? "任意" : h(c)}</td>`).join("")}<td class="small">${h(m.purpose_note[key] || "")}</td>
+        <td class="small">${(m.mokuromi_guide[key] || []).map(h).join("<br>")}</td></tr>`; }).join("")}</tbody></table></div>
+    <div class="grid cols-2" style="margin-top:14px">
+      <div class="card"><h3>稟議書記載事項</h3><ol class="small">${m.ringi_items.map(t => `<li>${h(t)}</li>`).join("")}</ol>
+        <p class="muted small">※予算金額と起案金額に大きな差異がある場合は、その理由を記載する。</p></div>
+      <div class="card"><h3>契約書取り交わしの条件</h3>
+        <p><strong>機械製造契約書</strong></p><ul class="small">${m.contract_rules.contract.map(t => `<li>${h(t)}</li>`).join("")}</ul>
+        <p><strong>秘密保持契約書</strong></p><ul class="small">${m.contract_rules.nda.map(t => `<li>${h(t)}</li>`).join("")}</ul>
+        <p><strong>収入印紙</strong>（機械製造契約書は必要・秘密保持契約書は不要）</p>
+        <table class="list plain small"><tbody>${m.stamp_tax.filter(([, t]) => t).map(([lim, t], i, arr) => `<tr><td>${i === 0 ? "1万円以上" : `${fmtNum(arr[i - 1][0] / 10000)}万円を超え`} ${fmtNum(lim / 10000)}万円以下</td><td class="num">${fmtNum(t)}円</td></tr>`).join("")}</tbody></table>
+      </div>
+    </div>`;
 }
 
 /* ================================================================ 作業記録フォーム */
@@ -1697,7 +2326,7 @@ function norm(s) {
 const EQ_FIELD_LABELS = {
   code: "設備No", name: "正式名", nickname: "通称", category: "種類", subgroup: "小分類", model: "型式", maker: "メーカー",
   vendor_id: "取引業者", supplier: "納入業者", asset_no: "資産No", serial_no: "製造番号", manufactured: "製造年",
-  delivered: "納入年月日", area: "エリア", status: "状態", note: "メモ", current_hours: "アワーメーター", files: "添付ファイル",
+  delivered: "納入年月日", renewed: "更新年月日", area: "エリア", status: "状態", note: "メモ", current_hours: "アワーメーター", files: "添付ファイル",
 };
 /* 変更内容の行（「設備No: 空欄 → K9」）。追加のときは field が空 */
 function eqChangeLines(items) {
@@ -1743,6 +2372,7 @@ async function renderEquipmentDetail(id) {
           <dt>製造番号</dt><dd>${h(eq.serial_no)}</dd>
           <dt>製造年</dt><dd>${h(eq.manufactured)}</dd>
           <dt>納入年月日</dt><dd>${h(eq.delivered)}</dd>
+          ${eq.renewed ? `<dt>更新年月日</dt><dd>${fmtDate(eq.renewed)}</dd>` : ""}
           <dt>メモ</dt><dd>${h(eq.note)}</dd>
           <dt>添付ファイル</dt><dd>${eq.files.length ? `<div class="rf-list">${eq.files.map(f => `<span class="rf-item"><a href="/record-files/${h(f.file)}" target="_blank" rel="noopener"><span class="rf-name"><span class="rf-type">${/\.pdf$/i.test(f.name) ? "PDF" : "写真"}</span>${h(f.name)}</span></a></span>`).join("")}</div>` : `<span class="muted">なし</span>`}</dd>
         </dl>
@@ -1798,6 +2428,12 @@ async function renderEquipmentDetail(id) {
         <td class="num nowrap" data-label="ロス金額">${yen(l.loss_amount)}</td></tr>`).join("")}
     </tbody></table></div>` : ""}
 
+    <div class="section-title"><h2>稟議（${eq.ringi.length}件）</h2><button class="btn small" id="add-ringi">この設備の稟議を起案</button></div>
+    ${eq.ringi.length ? `<div class="table-wrap"><table class="list responsive"><thead><tr><th>稟議番号</th><th>起案日</th><th>件名</th><th class="num">投資金額</th><th>状態</th></tr></thead><tbody>
+      ${eq.ringi.map(g => `<tr data-ringi="${g.id}"><td class="nowrap" data-label="稟議番号">${ringiNo(g)}</td><td class="nowrap" data-label="起案日">${fmtDate(g.drafted_on)}</td>
+        <td data-label="件名"><strong>${h(g.title)}</strong> <span class="muted small">${h(g.purpose || "")}</span></td><td class="num nowrap" data-label="投資金額">${senYen(g.amount)}</td>
+        <td class="nowrap" data-label="状態">${ringiBadge(g.status)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">なし</p>`}
+
     <div class="section-title"><h2 id="rec-count">作業履歴（${recs.length}件）</h2><button class="btn primary" id="add-rec">作業を記録</button></div>
     ${recs.length ? `<div class="search" style="margin-bottom:8px"><span>🔍</span><input id="rec-q" type="search" placeholder="作業内容・原因・結果・対策・作業者・日付で絞り込み"></div>` : ""}
     <div class="card"><ul class="timeline" id="rec-list"></ul></div>`;
@@ -1821,6 +2457,8 @@ async function renderEquipmentDetail(id) {
   $("#copy-eq").addEventListener("click", () => openEquipmentForm(null, eq));
   $("#add-rule").addEventListener("click", () => openRuleForm(null, { equipment_id: id }));
   $("#add-rec").addEventListener("click", () => openRecordForm(null, { equipment_id: id }));
+  $("#add-ringi").addEventListener("click", () => openRingiForm(null, { equipment_ids: [id] }));
+  $$("[data-ringi]").forEach(tr => tr.addEventListener("click", () => (location.hash = `#/ringi/${tr.dataset.ringi}`)));
   $$("[data-loss]").forEach(tr => tr.addEventListener("click", () => openLossForm(+tr.dataset.loss)));
   $("#hours-form").addEventListener("submit", async e => {
     e.preventDefault();
@@ -1838,7 +2476,7 @@ async function renderEquipmentDetail(id) {
 /* src を渡すとその設備をコピーした内容で「追加」の画面を開く（1台ごとに違う設備No・資産No・製造番号などは空にする） */
 async function openEquipmentForm(eq, src) {
   const [vendors] = await Promise.all([api("/vendors"), loadEquipment()]);  // 設備一覧は小分類の入力候補に使う
-  const e = eq || (src ? { ...src, code: "", asset_no: "", serial_no: "", manufactured: "", delivered: "", status: "稼働" }
+  const e = eq || (src ? { ...src, code: "", asset_no: "", serial_no: "", manufactured: "", delivered: "", renewed: "", status: "稼働" }
     : { status: "稼働", area: "前処理" });
   const f = (name, label, cls = "") => `<label class="field ${cls}"><span>${label}</span><input name="${name}" value="${h(e[name] ?? "")}"></label>`;
   const copyRules = src?.rules?.length
@@ -1855,6 +2493,8 @@ async function openEquipmentForm(eq, src) {
       <label class="field"><span>取引業者</span><select name="vendor_id"><option value="">なし</option>${vendors.map(v => `<option value="${v.id}" ${e.vendor_id == v.id ? "selected" : ""}>${h(v.name)}</option>`).join("")}</select></label>
       ${f("asset_no", "資産No")}${f("serial_no", "製造番号")}
       ${f("manufactured", "製造年")}${f("delivered", "納入年月日")}
+      ${eq ? `<label class="field"><span>更新年月日</span><input type="date" name="renewed" value="${h(e.renewed ?? "")}"><span class="hint">設備を入れ替えた・オーバーホールした日。日付を入れて保存すると作業履歴にも「設備更新」として残ります</span></label>
+      <label class="field"><span>更新の内容</span><input name="renewal_note" placeholder="例：新機種へ入替、オーバーホール"><span class="hint">作業履歴の実施内容に入ります（空欄でも可）</span></label>` : ""}
       <label class="field"><span>状態</span><select name="status"><option ${e.status === "稼働" ? "selected" : ""}>稼働</option><option ${e.status === "廃止" ? "selected" : ""}>廃止</option></select></label>
       ${f("area", "エリア")}
       <label class="field full"><span>メモ</span><textarea name="note">${h(e.note || "")}</textarea></label>
@@ -2075,7 +2715,13 @@ const CALIB_TAB = "校正";
 const calibState = { form: "" };
 let calMeta = null;
 async function loadCalMeta(force) { if (force || !calMeta) calMeta = await api("/calibrations/meta"); return calMeta; }
-const calNum = v => (v === "" || v == null || isNaN(+v) ? null : +v);
+/* 数字の入力 → 数字（空欄・読めないものは null）。全角・「−」・℃ などの単位も受け付ける（サーバーの calibration.to_num と同じ） */
+const calNum = v => {
+  if (v === "" || v == null) return null;
+  if (typeof v === "number") return v;
+  const t = String(v).replace(/℃/g, "").normalize("NFKC").replace(/[−ー‐－]/g, "-").replace(/°C|℃|秒|分|Hz|%|″|′|\s/g, "");
+  return t === "" || isNaN(+t) ? null : +t;
+};
 const calFmt = (v, sign) => (v == null ? "" : sign && v === 0 ? "±0.0" : (sign && v > 0 ? "+" : "") + v.toFixed(1));
 
 /* 基準温度計の補正温度（Ａ）を最小表示に合わせて処理する（0.1 そのまま / 0.5 二捨三入 / 1.0 四捨五入。保存時はサーバーで計算し直す） */
@@ -2127,8 +2773,11 @@ function calSummary(f, c) {
 
 /* 校正タブの最初の画面: 様式ごとの最新の記録 ＋ すべての様式の記録の一覧 */
 const CAL_ALL = "";
-const calUnit = f => ({ temp: "台", dt: "件", scale: "台", timer: "件", conveyor: "回" }[f.type]);
-const calIsTemp = f => f.type === "temp" || f.type === "dt" || f.type === "scale";
+const calUnit = f => ({ temp: "台", dt: "件", scale: "台", heat: "台", magnet: "か所", timer: "件", conveyor: "回" }[f.type]);
+const calIsTemp = f => f.type === "temp" || f.type === "dt" || f.type === "scale" || f.type === "heat" || f.type === "magnet";
+/* 一覧の「使用基準器」欄 */
+const calRefText = (f, c) => f.type === "temp" ? (c.reference ? `デジタル温度計 台帳№${c.reference}` : "")
+  : [c.reference, c.extra?.ref_no && `台帳№${c.extra.ref_no}`].filter(Boolean).join(" ");
 function calVerdict(f, c) {
   if (f.type === "conveyor") return c.result ? calResult(c.result) : '<span class="muted">未判定</span>';
   const u = calUnit(f);
@@ -2182,13 +2831,14 @@ async function drawCalibrations(el) {
   const forms = calMeta.order || Object.keys(calMeta.forms);
   if (calibState.form === CAL_ALL || !forms.includes(calibState.form)) { calibState.form = CAL_ALL; return drawCalibrationsAll(el, forms); }
   const f = calMeta.forms[calibState.form];
-  const temp = f.type === "temp" || f.type === "dt" || f.type === "scale";  // 測定機器ごとの行がある様式
+  const temp = calIsTemp(f);  // 測定機器ごとの行がある様式
   const list = await api("/calibrations?form=" + encodeURIComponent(calibState.form));
-  const col2 = { temp: "検査者", dt: "検査者", scale: "実施者", timer: "ライン名・工程名", conveyor: "CCP№・品名" }[f.type];
-  const unit = { temp: "台", dt: "件", scale: "台", timer: "件", conveyor: "回" }[f.type];
+  const col2 = { temp: "検査者", dt: "検査者", heat: "検査者", magnet: "検査者", scale: "実施者", timer: "ライン名・工程名", conveyor: "CCP№・品名" }[f.type];
+  const unit = calUnit(f);
   const verdict = c => f.type === "conveyor"
     ? (c.result ? calResult(c.result) : '<span class="muted">未判定</span>')
     : `${c.ng_count ? `<span class="lv over">否 ${c.ng_count}${unit}</span> ` : ""}${c.ok_count ? `<span class="lv ok">合 ${c.ok_count}${unit}</span>` : ""}`;
+  const refHead = temp && f.type !== "magnet" ? "使用基準器" : f.reference_label, countHead = f.type === "magnet" ? "か所数" : temp ? "台数" : "測定";
   el.innerHTML = `
     <div class="toolbar">
       <div class="cal-title">
@@ -2200,16 +2850,18 @@ async function drawCalibrations(el) {
       <button class="btn primary lg" id="new-cal" ${!temp || f.instruments.length ? "" : "disabled"}>${temp ? "検査を記録" : "校正を記録"}</button>
     </div>
     ${f.type === "scale" ? `<p class="muted cal-targets">対象：測定機器の${h(f.kind)} ${f.instruments.length}台（廃棄・欠番は除く。No・プラント・型式・表示目盛は${h(f.kind)}の台帳から）</p>`
+      : f.type === "magnet" ? (f.instruments.length ? `<p class="muted cal-targets">対象：測定機器の${h(f.kind)} ${f.instruments.length}か所（廃棄・欠番は除く。設置場所・使用方法・本数・メーカー・購入年月は${h(f.kind)}の台帳から。場所を増やす・撤去するときは「${h(f.kind)}」タブで）</p>`
+        : `<p class="err">${h(f.kind)}が測定機器に登録されていません。<code>python calibration.py</code> で記録書から登録するか、「${h(f.kind)}」タブで追加してください。</p>`)
       : !temp ? "" : f.instruments.length ? `<p class="muted cal-targets">対象：${f.instruments.map(i => h(`${f.kind} ${i.no}（${[i.plant, i.type].filter(Boolean).join(" ")}）`)).join("、")}</p>`
       : `<p class="err">${h(f.kind)}が測定機器に登録されていません。先に「${h(f.kind)}」タブで追加してください。</p>`}
     <div class="table-wrap"><table class="list responsive"><thead><tr>
-      <th>検査年月日</th><th>${col2}</th><th>${h(temp ? "使用基準器" : f.reference_label)}</th><th>${temp ? "台数" : "測定"}</th><th>判定</th><th>確認</th><th></th>
+      <th>検査年月日</th><th>${col2}</th><th>${h(refHead)}</th><th>${countHead}</th><th>判定</th><th>確認</th><th></th>
     </tr></thead><tbody>${list.map(c => `
       <tr data-cal="${c.id}">
         <td class="nowrap" data-label="検査年月日"><strong>${fmtDate(c.inspected_on)}</strong>${c.extra?.inspected_time ? ` <span class="muted">${h(c.extra.inspected_time)}</span>` : ""}</td>
         <td data-label="${col2}">${h(calSummary(f, c))}</td>
-        <td data-label="${h(temp ? "使用基準器" : f.reference_label)}">${c.reference ? (f.type === "temp" ? `デジタル温度計 台帳№${h(c.reference)}` : h(c.reference)) : ""}</td>
-        <td data-label="${temp ? "台数" : "測定"}">${c.row_count}${unit}</td>
+        <td data-label="${h(refHead)}">${h(calRefText(f, c))}</td>
+        <td data-label="${countHead}">${c.row_count}${unit}</td>
         <td data-label="判定">${verdict(c)}</td>
         <td data-label="確認">${h(f.approvals.filter(([k]) => c[k]).map(([k, l]) => `${l} ${c[k]}`).join("・"))}</td>
         <td><a class="btn small" href="/print/calibrations/${c.id}" target="_blank" rel="noopener" data-stop>印刷</a></td>
@@ -2227,7 +2879,7 @@ function calTempBody(f, c) {
   const lines = [...c.rows.map(r => ({ ...r, daily_ok: r.daily_ok === 1 ? "合" : r.daily_ok === 0 ? "否" : "" })),
     ...f.instruments.filter(i => !saved.has(i.id)).map(i => ({ instrument_id: i.id, no: i.no, plant: i.plant, type: i.type, min_display: i.default_min, daily_ok: "", zone: "" }))]
     .sort((a, b) => (order.get(a.instrument_id) ?? 1e9) - (order.get(b.instrument_id) ?? 1e9));
-  const num = (name, v) => `<input name="${name}" type="number" step="any" inputmode="decimal" value="${v ?? ""}">`;
+  const num = (name, v) => `<input name="${name}" type="text" inputmode="decimal" autocomplete="off" value="${v ?? ""}">`;
   const minOpt = cur => f.min_displays.map(v => `<option value="${v}" ${+cur === v ? "selected" : ""}>${v.toFixed(1)}℃</option>`).join("");
   return {
     help: `<summary>日常点検項目・合否判定基準・器差の求め方</summary>
@@ -2273,6 +2925,53 @@ function calTempBody(f, c) {
   };
 }
 
+/* 加熱装置に付属している温度計（蒸煮BOX・たれ）: 行 = 測定機器 1 台。処理後温度の欄はなく、器差 ＝ 検査温度計の表示 − 基準温度計の補正温度。
+   ±1.0℃以下なら合。検査温度は行ごとに入れる（初期値は記録書の 98℃ か前回の値） */
+function calHeatBody(f, c) {
+  const saved = new Set(c.rows.map(r => r.instrument_id));
+  const order = new Map(f.instruments.map((i, n) => [i.id, n]));
+  const zoneNum = z => (z || "").replace(/℃/g, "");
+  const lines = [...c.rows.map(r => ({ ...r, daily_ok: r.daily_ok === 1 ? "合" : r.daily_ok === 0 ? "否" : "" })),
+    ...f.instruments.filter(i => !saved.has(i.id)).map(i => ({ instrument_id: i.id, no: i.no, plant: i.plant, type: i.type, daily_ok: "", zone: i.preset?.zone || "" }))]
+    .sort((a, b) => (order.get(a.instrument_id) ?? 1e9) - (order.get(b.instrument_id) ?? 1e9));
+  const num = (name, v) => `<input name="${name}" type="text" inputmode="decimal" autocomplete="off" value="${v ?? ""}">`;
+  return {
+    help: `<summary>日常点検項目・合否判定基準</summary>
+      <p><strong>日常点検項目</strong></p><ol>${f.daily_items.map(t => `<li>${h(t)}</li>`).join("")}</ol>
+      <p><strong>合否判定基準</strong>　器差 ±${f.limit.toFixed(1)}℃以下 … 合（器差分を補正して使用可能）／ ±${f.limit.toFixed(1)}℃超 … 否（不合格とし、処置する）</p>
+      <p class="muted">器差 ＝ 検査温度計の表示 − 基準温度計の補正温度。補正温度 ＝ −器差。器差・判定・補正温度は自動で計算します。</p>`,
+    html: `<table class="cal-table"><thead><tr>
+      <th>${f.no_is_row ? "№" : "管理番号"}</th><th>${h(f.plant_label)}</th><th>${h(f.name_label)}</th><th>日常点検</th><th>検査温度(℃)</th>
+      <th>基準温度計<br>表示(℃)</th><th>基準温度計<br>補正温度(℃)</th><th>検査温度計<br>表示(℃)</th>
+      <th>器差(℃)</th><th>判定</th><th>補正温度(℃)</th><th>不合格時の<br>処置記録№</th>
+    </tr></thead><tbody>${lines.map((r, n) => `
+      <tr data-n="${n}">
+        <td class="code"><strong>${h(r.no || "")}</strong></td><td>${h(r.plant || "")}</td><td>${h(r.type || "")}</td>
+        <td><select name="daily_ok">${calOpt(["合", "否"], r.daily_ok)}</select></td>
+        <td><input name="zone" class="short" inputmode="decimal" value="${h(zoneNum(r.zone))}"></td>
+        <td>${num("ref_display", r.ref_display)}</td><td>${num("ref_corrected", r.ref_corrected)}</td>
+        <td>${num("inst_display", r.inst_display)}</td>
+        <td class="calc" data-out="error"></td><td class="calc" data-out="result"></td><td class="calc" data-out="correction"></td>
+        <td><input name="action_no" value="${h(r.action_no || "")}" class="short"></td>
+      </tr>`).join("")}</tbody></table>
+      <p class="hint">灰色の欄（器差・判定・補正温度）は自動で入ります。補正温度が空欄のときは基準温度計の表示をそのまま使います。検査しなかった機器の行は空欄のままにすると残りません（検査温度だけでは残りません）。</p>`,
+    read: tr => {
+      const g = name => $(`[name=${name}]`, tr).value;
+      return { instrument_id: lines[+tr.dataset.n].instrument_id, min_display: 0.1, daily_ok: g("daily_ok"), zone: g("zone"),
+        ref_display: calNum(g("ref_display")), ref_corrected: calNum(g("ref_corrected")), inst_display: calNum(g("inst_display")), action_no: g("action_no") };
+    },
+    update(tr) {
+      const r = this.read(tr);
+      $("[name=ref_corrected]", tr).placeholder = r.ref_display ?? "";
+      const out = calCompute(r, f.limit, true);
+      $("[data-out=error]", tr).textContent = calFmt(out.error, true);
+      $("[data-out=correction]", tr).textContent = calFmt(out.correction, true);
+      $("[data-out=result]", tr).innerHTML = calResult(out.result);
+      return out.result;
+    },
+  };
+}
+
 /* デジタル温度計（ランクA・B）: 様式で決めた行（1 台に高温側・低温側の 2 行があるものあり）。保存した行は sort_order（= 行の番号）で突き合わせる */
 function calDtBody(f, c) {
   const byIdx = new Map(c.rows.map(r => [r.sort_order, r]));
@@ -2282,7 +2981,7 @@ function calDtBody(f, c) {
       min_display: r.min_display ?? 0.1, canRound: f.rounding === "low" && l.low };
   });
   const missing = (f.lines || []).filter(l => !l.instrument_id).map(l => l.no);
-  const num = (name, v) => `<input name="${name}" type="number" step="any" inputmode="decimal" value="${v ?? ""}">`;
+  const num = (name, v) => `<input name="${name}" type="text" inputmode="decimal" autocomplete="off" value="${v ?? ""}">`;
   const rounding = !!f.rounding;
   return {
     help: `<summary>日常点検項目・合否判定基準${rounding ? "・低温側の器差の求め方" : ""}</summary>
@@ -2352,7 +3051,7 @@ function calScaleBody(f, c) {
   const areas = [...new Set(f.instruments.map(i => i.area).filter(Boolean))];
   const pick = (name, cur) => `<select name="${name}">${calOpt(["合", "否"], cur)}</select>`;
   const w = (i, d) => `<td class="w"><input name="w${i}" value="${h(d[`w${i}`] || "")}" class="mini" placeholder="10kg"></td>
-    <td><input name="r${i}" type="number" step="any" inputmode="decimal" class="short" value="${d[`r${i}`] ?? ""}"><div class="cal-sub" data-out="d${i}"></div></td>`;
+    <td><input name="r${i}" type="text" inputmode="decimal" autocomplete="off" class="short" value="${d[`r${i}`] ?? ""}"><div class="cal-sub" data-out="d${i}"></div></td>`;
   return {
     help: `<summary>許容差と判定のしかた</summary>
       <p>許容差（定期検査・使用分銅ランクA）：100g以下 … ±表示目盛　100g超え～12kg以下 … ±表示目盛×2　12kg超え～ … ±表示目盛×3</p>
@@ -2401,11 +3100,73 @@ function calScaleBody(f, c) {
   };
 }
 
+/* マグネットトラップ 磁力確認記録: 行 = 測定機器のマグネットバー（設置場所 1 か所）。1 本ごとのガウス数（最高値）を入れ、
+   全部が基準値（手持 3000G / 取付 5000G 以上。サーバーが場所ごとの limit を渡す）以上なら合、1 本でも下回れば否（calibration.compute_magnet と同じ） */
+const calGauss = v => (v == null ? "" : v.toLocaleString("ja-JP"));
+function calMagnetBody(f, c) {
+  const saved = new Map(c.rows.map(r => [r.instrument_id, r]));
+  const lines = f.instruments.map(i => ({ inst: i, d: saved.get(i.id)?.data || {} }));
+  for (const r of c.rows) if (!f.instruments.some(i => i.id === r.instrument_id))  // 記録のあとで廃棄にした場所など
+    lines.push({ inst: { id: r.instrument_id, no: r.no, plant: r.plant, bars: (r.data?.g || []).length || 1, limit: r.data?.limit || f.limits["取付"] }, d: r.data || {} });
+  const areas = [...new Set(f.instruments.map(i => i.area).filter(Boolean))];
+  const num = (k, v) => `<input name="g${k}" type="text" inputmode="numeric" autocomplete="off" class="mini" value="${v ?? ""}" title="${k}本目">`;
+  const spares = (c.id ? c.extra?.spares || [] : (f.last_spares || []).map(label => ({ label, g: [] })));
+  const spareRow = (s = {}) => `<tr><td><input name="label" value="${h(s.label || "")}" placeholder="例：短3本"></td>
+    ${Array.from({ length: f.spare_values }, (_, k) => `<td><input name="s${k}" type="text" inputmode="numeric" autocomplete="off" class="mini" value="${s.g?.[k] ?? ""}"></td>`).join("")}
+    <td><button type="button" class="btn small" data-del-spare title="この行を消す">✕</button></td></tr>`;
+  return {
+    help: `<summary>基準値と判定のしかた</summary>
+      <p>基準値：${f.criteria.map(h).join("　")}</p>
+      ${f.notes.map(([a, b]) => `<p>${h(a)} ${h(b)}</p>`).join("")}
+      <p class="muted">本数ぶんのガウス数を入れると、全部が基準値（手持 ${calGauss(f.limits["手持"])}G・取付 ${calGauss(f.limits["取付"])}G 以上）なら合、1 本でも下回れば否になります。判定の欄で合・否を選ぶと、そちらを優先します。新しく記録するときは、グレーの小さい数字で前回の値を出します。</p>`,
+    html: `${areas.length > 1 ? `<p><label>エリア <select id="cal-area"><option value="">すべて</option>${areas.map(a => `<option>${h(a)}</option>`).join("")}</select></label>
+      <span class="hint">絞り込んでも、入れた値はすべて保存されます。</span></p>` : ""}
+      <table class="cal-table cal-scale cal-mag"><thead>
+      <tr><th>No</th><th>プラント</th><th>工程名</th><th>手持/取付</th><th>本数</th><th>ガウス数（実測/本毎）</th><th>判定</th><th>改善処置</th></tr>
+    </thead><tbody>${lines.map(({ inst: i, d }, n) => `
+      <tr data-n="${n}" data-area="${h(i.area || "")}">
+        <td class="code"><strong>${h(i.no)}</strong></td><td class="l">${h(i.plant || "")}</td><td class="l">${h(i.process || "")}</td>
+        <td>${h(i.purpose || "")}<div class="cal-sub">${calGauss(i.limit)}G以上</div></td><td>${i.bars === 1 ? "単" : `複（${i.bars}本）`}</td>
+        <td class="l"><div class="mag-g">${Array.from({ length: i.bars }, (_, k) => `<span>${num(k + 1, d.g?.[k])}${!c.id && i.last?.g?.[k] != null ? `<i class="cal-sub">${calGauss(i.last.g[k])}</i>` : ""}</span>`).join("")}</div>
+          <div class="cal-sub" data-out="min"></div></td>
+        <td><span data-out="result"></span><select name="result_manual" title="選ぶと自動の判定より優先">${calOpt(["合", "否"], d.result_manual, "自動")}</select></td>
+        <td><input name="action" value="${h(d.action || "")}" placeholder="例：1本交換予定"></td>
+      </tr>`).join("")}</tbody></table>
+      <p class="hint">検査しなかった場所は空欄のままにすると残りません。${!c.id && f.instruments.some(i => i.last) ? `グレーの数字は前回（${h(fmtDate(f.instruments.find(i => i.last).last.date))} など）の値です。` : ""}</p>`,
+    after: `<h3 class="cal-all-h" style="margin-top:14px">予備マグネット</h3>
+      <div class="table-wrap"><table class="cal-table cal-spares" style="min-width:0"><thead><tr><th>予備マグネット</th>${Array.from({ length: f.spare_values }, (_, k) => `<th>${k + 1}</th>`).join("")}<th></th></tr></thead>
+        <tbody>${spares.map(spareRow).join("")}</tbody></table></div>
+      <p><button type="button" class="btn small" id="cal-add-spare">＋ 予備を追加</button> <span class="hint">名前も数字もない行は残りません（判定はしません）。</span></p>`,
+    bind() {
+      const tb = $(".cal-spares tbody");
+      $("#cal-add-spare").addEventListener("click", () => tb.insertAdjacentHTML("beforeend", spareRow()));
+      tb.addEventListener("click", e => { if (e.target.closest("[data-del-spare]")) e.target.closest("tr").remove(); });
+    },
+    extra: () => ({ spares: $$(".cal-spares tbody tr").map(tr => ({ label: $("[name=label]", tr).value,
+      g: Array.from({ length: f.spare_values }, (_, k) => calNum($(`[name=s${k}]`, tr).value)) })) }),
+    read: tr => {
+      const ln = lines[+tr.dataset.n];
+      return { instrument_id: ln.inst.id, result_manual: $("[name=result_manual]", tr).value, action: $("[name=action]", tr).value,
+        g: Array.from({ length: ln.inst.bars }, (_, k) => calNum($(`[name=g${k + 1}]`, tr).value)) };
+    },
+    update(tr) {
+      const r = this.read(tr), { limit, bars } = lines[+tr.dataset.n].inst;
+      const vals = r.g.filter(v => v != null);
+      r.g.forEach((v, k) => $(`[name=g${k + 1}]`, tr).classList.toggle("low", v != null && v < limit));
+      const min = vals.length ? Math.min(...vals) : null;
+      $("[data-out=min]", tr).textContent = bars > 1 && min != null ? `最低 ${calGauss(min)}G（${vals.length}/${bars}本）` : "";
+      const auto = min != null && min < limit ? "否" : vals.length >= bars ? "合" : null;
+      $("[data-out=result]", tr).innerHTML = auto ? `${calResult(auto)}<br>` : "";
+      return r.result_manual || auto;
+    },
+  };
+}
+
 const CAL_FREE_NUMS = { timer: ["set_min", "set_sec", "act_min", "act_sec"], conveyor: ["freq", "ref_min", "ref_sec", "act_min", "act_sec"] };
 function calFreeBody(f, c) {
   const rows = c.rows.map(r => r.data || {});
   while (rows.length < f.rows) rows.push({});
-  const num = (name, v, cls = "mini") => `<input name="${name}" type="number" step="any" inputmode="decimal" class="${cls}" value="${v ?? ""}">`;
+  const num = (name, v, cls = "mini") => `<input name="${name}" type="text" inputmode="decimal" autocomplete="off" class="${cls}" value="${v ?? ""}">`;
   const devices = `<datalist id="cal-devices">${(f.suggest.device || []).map(v => `<option value="${h(v)}">`).join("")}</datalist>`;
   const timerRow = (d = {}) => `<tr>
       <td><input name="device" list="cal-devices" value="${h(d.device || "")}" placeholder="例：A蒸煮①"></td>
@@ -2451,8 +3212,10 @@ async function openCalibration(id, form = calibState.form) {
   const c = id ? await api(`/calibrations/${id}`) : { form, inspected_on: state.meta.today, inspector: currentUser(), rows: [], extra: {} };
   const f = calMeta.forms[c.form];
   if (!f) { toast("様式が見つかりません"); return; }
-  const temp = f.type === "temp" || f.type === "dt" || f.type === "scale";  // 測定機器ごとの行がある様式
-  const body = f.type === "dt" ? calDtBody(f, c) : f.type === "scale" ? calScaleBody(f, c) : temp ? calTempBody(f, c) : calFreeBody(f, c);
+  const temp = calIsTemp(f);  // 測定機器ごとの行がある様式
+  const body = f.type === "dt" ? calDtBody(f, c) : f.type === "scale" ? calScaleBody(f, c) : f.type === "heat" ? calHeatBody(f, c)
+    : f.type === "magnet" ? calMagnetBody(f, c)
+    : temp ? calTempBody(f, c) : calFreeBody(f, c);
   const sug = f.suggest || {};
   const refs = [...new Set([...f.references.map(r => r.no), ...(sug.reference || [])])];
   const list = (key, vals) => vals?.length ? `list="cal-sug-${key}"` : "";
@@ -2465,21 +3228,22 @@ async function openCalibration(id, form = calibState.form) {
       <label class="field"><span>検査年月日<em class="req">*</em></span><input type="date" name="inspected_on" value="${h(c.inspected_on || "")}" required></label>
       ${f.extra_fields.filter(([k]) => k === "inspected_time").map(([k, l]) => `<label class="field"><span>${h(l)}</span><input type="time" data-extra name="${k}" value="${h(extra[k] || "")}"></label>`).join("")}
       ${f.has_inspector ? `<label class="field"><span>検査者</span><input name="inspector" list="author-list" value="${h(c.inspector || "")}"></label>` : ""}
-      ${f.extra_fields.filter(([k]) => k !== "inspected_time").map(([k, l]) => `<label class="field"><span>${h(l)}</span><input data-extra name="${k}" ${list(k, sug[k])} value="${h(extra[k] || "")}">${datalist(k, sug[k])}</label>`).join("")}
+      ${f.extra_fields.filter(([k]) => k !== "inspected_time" && k !== "ref_no").map(([k, l]) => `<label class="field"><span>${h(l)}</span><input data-extra name="${k}" ${list(k, sug[k])} value="${h(extra[k] || "")}">${datalist(k, sug[k])}</label>`).join("")}
       <label class="field"><span>${h(f.reference_label)}</span>${f.reference_options
         ? `<select name="reference">${calOpt([...new Set([...f.reference_options, ...(c.reference ? [c.reference] : [])])], c.reference)}</select>`
         : `<input name="reference" ${list("reference", refs)} value="${h(c.reference || "")}">${datalist("reference", refs)}`}</label>
-      ${f.approvals.map(([k, l]) => `<label class="field"><span>${f.has_inspector ? `確認（${h(l)}）` : h(l)}</span><input name="${k}" ${k === "approved_staff" ? 'list="author-list"' : ""} value="${h(c[k] || "")}"></label>`).join("")}
+      ${f.extra_fields.filter(([k]) => k === "ref_no").map(([k, l]) => `<label class="field"><span>${h(l)}</span><input data-extra name="${k}" ${list("ref_no", refs)} value="${h(extra[k] || "")}">${datalist("ref_no", refs)}</label>`).join("")}
+      ${f.approvals.map(([k, l]) => `<label class="field"><span>${f.has_inspector && l !== "確認" ? `確認（${h(l)}）` : h(l)}</span><input name="${k}" ${k === "approved_staff" ? 'list="author-list"' : ""} value="${h(c[k] || "")}"></label>`).join("")}
       <label class="field full"><span>${h(f.note_label)}</span>${temp ? `<input name="note" value="${h(c.note || "")}">` : `<textarea name="note" rows="3">${h(c.note || "")}</textarea>`}</label>
     </div>
     <details class="cal-help">${body.help}</details>
-    <div class="table-wrap">${body.html}</div>
+    <div class="table-wrap">${body.html}</div>${body.after || ""}
     <p class="err" id="form-err" hidden></p>`, `
     ${id ? `<button type="button" class="btn left danger" id="del-cal">削除</button>
       <a class="btn" href="/print/calibrations/${id}" target="_blank" rel="noopener" title="保存した内容を印刷します">印刷</a>` : ""}
     <button type="button" class="btn" data-close>キャンセル</button><button type="submit" class="btn primary">保存</button>`);
   modal.classList.add("wide");
-  const rowsEl = () => $$(".cal-table tbody tr");
+  const rowsEl = () => $$(".cal-table:not(.cal-spares) tbody tr");
   const refresh = () => {
     const results = rowsEl().map(tr => { const r = body.update(tr); tr.classList.toggle("ng", r === "否"); return r; });
     if ($("#cal-overall")) { const o = calOverall(f, results); $("#cal-overall").innerHTML = o ? calResult(o) : '<span class="muted">未判定（5回とも入れると判定します）</span>'; }
@@ -2490,6 +3254,7 @@ async function openCalibration(id, form = calibState.form) {
   refresh();
   $("#cal-area")?.addEventListener("change", e => rowsEl().forEach(tr => { tr.hidden = !!e.target.value && tr.dataset.area !== e.target.value; }));
   $("#cal-add-row")?.addEventListener("click", () => { tbody.insertAdjacentHTML("beforeend", body.timerRow()); refresh(); });
+  body.bind?.();
   $("#cal-copy-first")?.addEventListener("click", () => {
     const [first, ...rest] = rowsEl();
     rest.forEach(tr => ["freq", "ref_min", "ref_sec"].forEach(k => { if (!$(`[name=${k}]`, tr).value) $(`[name=${k}]`, tr).value = $(`[name=${k}]`, first).value; }));
@@ -2506,6 +3271,7 @@ async function openCalibration(id, form = calibState.form) {
     const data = { form: c.form, ...Object.fromEntries(head.filter(el => !("extra" in el.dataset)).map(el => [el.name, el.value])),
       extra: Object.fromEntries(head.filter(el => "extra" in el.dataset).map(el => [el.name, el.value])),
       rows: rowsEl().map(tr => body.read(tr)) };
+    if (body.extra) Object.assign(data.extra, body.extra());
     try {
       const res = await api(id ? `/calibrations/${id}` : "/calibrations", { method: id ? "PUT" : "POST", body: data });
       const results = rowsEl().map(tr => body.update(tr));

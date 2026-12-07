@@ -22,6 +22,7 @@ import calibration as calib_mod
 import instruments as inst_mod
 import instruments_xlsx
 import losses as loss_mod
+import ringi as ringi_mod
 import pla
 import pla_sheets
 import parts_catalog
@@ -158,6 +159,12 @@ def _act_calib(conn, cal_id, d=None):
             "ref_type": "calibration", "ref_id": cal_id}
 
 
+def _act_ringi(conn, ringi_id, d):
+    x = _row(conn, "SELECT ringi_no, title, status FROM ringi WHERE id=?", ringi_id) | {k: d[k] for k in ("ringi_no", "title") if d.get(k)}
+    return {"target": " ".join(filter(None, [f"稟第{x['ringi_no']}号" if x.get("ringi_no") else None, x.get("title")])),
+            "detail": d.get("status") if d.get("status") and d.get("status") != x.get("status") else None, "ref_type": "ringi", "ref_id": ringi_id}
+
+
 def _act_loss(conn, loss_id, d):
     x = _row(conn, "SELECT occurred_date, loss_type, line, equipment_id, equipment_text, situation FROM losses WHERE id=?", loss_id)
     x |= {k: d[k] for k in ("occurred_date", "loss_type", "line", "equipment_id", "equipment_text", "situation") if d.get(k)}
@@ -173,6 +180,11 @@ ACTIVITY = {  # API の関数名: (分類, 操作, 何に対してかを返す�
     "loss_confirm": ("ロス調査", "設備を確定", lambda c, a, d: _act_loss(c, a["loss_id"], {"equipment_id": d.get("equipment_id")})),
     "loss_delete": ("ロス調査", "削除", lambda c, a, d: _act_loss(c, a["loss_id"], d)),
     "loss_rate_update": ("ロス調査", "時間単価を変更", lambda c, a, d: {"detail": f"{d.get('hourly_rate')}円/h", "ref_type": "loss"}),
+    "ringi_create": ("稟議", "起案", lambda c, a, d: _act_ringi(c, None, d)),
+    "ringi_update": ("稟議", "変更", lambda c, a, d: _act_ringi(c, a["ringi_id"], d)),
+    "ringi_delete": ("稟議", "削除", lambda c, a, d: _act_ringi(c, a["ringi_id"], d)),
+    "ringi_file_upload": ("稟議", "添付ファイル追加", lambda c, a, d: _act_ringi(c, a["ringi_id"], {}) | {"detail": f"{len(request.files.getlist('file'))}件"}),
+    "ringi_company_update": ("稟議", "自社情報を変更", lambda c, a, d: {"ref_type": "ringi"}),
     "equipment_create": ("設備台帳", "登録", lambda c, a, d: {"target": d.get("name"), "area": d.get("area"), "ref_type": "equipment"}),
     "equipment_update": ("設備台帳", "変更", lambda c, a, d: dict(zip(("target", "area"), _eq_target(c, a["eq_id"])), ref_type="equipment", ref_id=a["eq_id"])),
     "equipment_hours": ("設備台帳", "アワーメーター更新", lambda c, a, d: dict(zip(("target", "area"), _eq_target(c, a["eq_id"])), detail=f"{d.get('current_hours')}h", ref_type="equipment", ref_id=a["eq_id"])),
@@ -457,11 +469,15 @@ def equipment_detail(eq_id):
         """SELECT id, occurred_date, occurred_time, loss_type, cause_type, recurrence, line, situation, direct_cause,
                   stop_min, loss_amount, waste_amount, record_id, equipment_confirmed
            FROM losses WHERE equipment_id = ? ORDER BY occurred_date DESC, occurred_time DESC, id DESC""", (eq_id,)))
+    eq["ringi"] = rows(conn.execute(
+        """SELECT r.id, r.ringi_no, r.title, r.purpose, r.status, r.amount, r.drafted_on, r.decided_on, x.record_id
+           FROM ringi_equipment x JOIN ringi r ON r.id = x.ringi_id WHERE x.equipment_id = ?
+           ORDER BY COALESCE(r.drafted_on, r.created_at) DESC, r.id DESC""", (eq_id,)))
     return jsonify(eq)
 
 
 EQ_FIELDS = ["code", "name", "nickname", "category", "subgroup", "model", "maker", "vendor_id", "supplier", "asset_no", "serial_no",
-             "manufactured", "delivered", "area", "status", "note"]
+             "manufactured", "delivered", "renewed", "area", "status", "note"]
 
 
 @app.post("/api/equipment")
@@ -504,8 +520,15 @@ def equipment_update(eq_id):
     # 画面からは文字列で来るので（取引業者の ID など）文字にそろえて比べ、変わった項目だけ履歴に残す
     as_text = lambda v: None if v in (None, "") else str(v)
     changes = {f: (old[f], new[f]) for f in fields if as_text(old[f]) != as_text(new[f])}
+    if new.get("renewed"):
+        try:
+            dt.date.fromisoformat(new["renewed"])
+        except ValueError:
+            abort(400, "更新年月日の形式が不正です")
     conn.execute(f"UPDATE equipment SET {', '.join(f + '=?' for f in fields)} WHERE id=?",
                  list(new.values()) + [eq_id])
+    if "renewed" in changes and new["renewed"]:
+        log_renewal(conn, eq_id, new["renewed"], blank_to_none(d.get("renewal_note")), changes)
     if changes:
         log_equipment(conn, eq_id, "変更", changes, by=request_user())
         note_activity(detail="・".join(EQ_FIELD_LABELS[f] for f in changes))
@@ -513,6 +536,17 @@ def equipment_update(eq_id):
         note_activity(skip=True)
     conn.commit()
     return jsonify(ok=True)
+
+
+def log_renewal(conn, eq_id, date, note, changes):
+    """設備を更新した（更新年月日を入れた）ら作業履歴にも残す。同じ保存で変えた型式・製造番号なども書き添える。"""
+    same = [f"{EQ_FIELD_LABELS[f]}: {a or '（空欄）'} → {b or '（空欄）'}" for f, (a, b) in changes.items()
+            if f in ("model", "maker", "serial_no", "manufactured", "delivered", "asset_no")]
+    content = "設備更新" + (f"：{note}" if note else "") + (f"（{'、'.join(same)}）" if same else "")
+    conn.execute(
+        """INSERT INTO records(equipment_id, kind, status, done_date, content, author, source)
+           VALUES (?, '工事', '完了', ?, ?, ?, 'app')""",
+        (eq_id, date, content, request_user()))
 
 
 @app.get("/api/equipment/export.xlsx")
@@ -743,6 +777,7 @@ def record_delete(rec_id):
     conn.execute("DELETE FROM part_events WHERE record_id=?", (rec_id,))
     conn.execute("DELETE FROM record_files WHERE record_id=?", (rec_id,))  # ファイル本体はバックアップから戻せるよう残す
     conn.execute("UPDATE losses SET record_id=NULL WHERE record_id=?", (rec_id,))  # ロスは残す（つながりだけ外す）
+    conn.execute("UPDATE ringi_equipment SET record_id=NULL WHERE record_id=?", (rec_id,))  # 稟議も残す
     conn.execute("DELETE FROM records WHERE id=?", (rec_id,))
     conn.commit()
     return jsonify(ok=True)
@@ -759,7 +794,8 @@ def record_file(name):
     """inline で返す（PDF・写真はブラウザでそのまま開く）。?dl=1 なら元のファイル名でダウンロード。"""
     if request.args.get("dl"):
         r = db().execute("""SELECT name FROM record_files WHERE file=? UNION ALL
-                            SELECT name FROM equipment_files WHERE file=? LIMIT 1""", (name, name)).fetchone()
+                            SELECT name FROM equipment_files WHERE file=? UNION ALL
+                            SELECT name FROM ringi_files WHERE file=? LIMIT 1""", (name, name, name)).fetchone()
         return send_from_directory(RECORD_FILE_DIR, name, as_attachment=True,
                                    download_name=(r and r["name"]) or name)
     return send_from_directory(RECORD_FILE_DIR, name, max_age=86400 * 30)
@@ -1714,12 +1750,27 @@ def calibrations_meta():
             for i in insts:
                 i["ranges"] = [[float(c) if c is not None else None, float(dv)] for c, dv in calib_mod.parse_division(i["division"], i["capacity"])]
                 i["preset"] = presets.get(i["id"], {})
+        elif f.get("type") == "magnet":  # マグネット: 台帳の場所ごとに本数・基準値と前回の値
+            insts = magnet_instruments(conn, f)
+            last = {}
+            for r in conn.execute("""SELECT r.instrument_id, r.data, c.inspected_on FROM calibration_rows r JOIN calibrations c ON c.id = r.calibration_id
+                                     WHERE c.form=? ORDER BY c.inspected_on DESC, c.id DESC""", (name,)):
+                last.setdefault(r["instrument_id"], {"date": r["inspected_on"], "g": _json(r["data"]).get("g", [])})
+            for i in insts:
+                i["last"] = last.get(i["id"])
+            prev = conn.execute("SELECT extra FROM calibrations WHERE form=? ORDER BY inspected_on DESC, id DESC LIMIT 1", (name,)).fetchone()
+            spares = _json(prev["extra"]).get("spares") if prev else None
+            f = {**f, "last_spares": [s.get("label") for s in spares] if spares else f["spares_default"]}
         elif f.get("kind"):
             insts = rows(conn.execute(
                 "SELECT id, no, plant, type, division, area, status FROM instruments WHERE kind=? AND status NOT IN ('廃棄','欠番') "
                 "ORDER BY sort_order IS NULL, sort_order, id", (f["kind"],)))
             for i in insts:
                 i["default_min"] = calib_default_min(f, i["division"])
+            if f.get("type") == "heat":  # 加熱装置: 検査温度の初期値（記録書の 98℃ / 前回の値）
+                presets = {r["instrument_id"]: _json(r["data"]) for r in conn.execute("SELECT instrument_id, data FROM calib_presets WHERE form=?", (name,))}
+                for i in insts:
+                    i["preset"] = presets.get(i["id"], {})
         refs = rows(conn.execute(
             "SELECT no, plant, type FROM instruments WHERE kind=? AND status NOT IN ('廃棄','欠番') ORDER BY sort_order IS NULL, sort_order, id",
             (f.get("reference_kind"),)))
@@ -1727,7 +1778,7 @@ def calibrations_meta():
         suggest = {}
         for c in conn.execute("SELECT reference, extra FROM calibrations WHERE form=? ORDER BY inspected_on DESC", (name,)):
             for k, val in [("reference", c["reference"]), *_json(c["extra"]).items()]:
-                if val and val not in suggest.setdefault(k, []):
+                if val and isinstance(val, str) and val not in suggest.setdefault(k, []):
                     suggest[k].append(val)
         if f.get("type") == "timer":
             for r in conn.execute("SELECT r.data FROM calibration_rows r JOIN calibrations c ON c.id = r.calibration_id WHERE c.form=?", (name,)):
@@ -1778,6 +1829,16 @@ def scale_instruments(conn, form):
         "ORDER BY sort_order IS NULL, sort_order, id", (form["kind"],)))
 
 
+def magnet_instruments(conn, form):
+    insts = rows(conn.execute(
+        "SELECT id, no, plant, process, purpose, capacity, maker, purchased_raw, division, area, status FROM instruments "
+        "WHERE kind=? AND status NOT IN ('廃棄','欠番') ORDER BY sort_order IS NULL, sort_order, id", (form["kind"],)))
+    for i in insts:
+        i["bars"] = min(calib_mod.bar_count(i["capacity"]), form["max_bars"])
+        i["limit"] = calib_mod.magnet_limit(form, i["purpose"])
+    return insts
+
+
 def calib_temp_rows(conn, form, raw_rows):
     """温度計の行（庫内温度計・室温計: 1 行 = 1 台 / デジタル温度計: 様式の行。1 台 2 行のものあり）。"""
     kind_ids = {r[0]: r[1] for r in conn.execute("SELECT id, no FROM instruments WHERE kind=?", (form["kind"],))}
@@ -1802,7 +1863,10 @@ def calib_temp_rows(conn, form, raw_rows):
             row[f] = _calib_num(r.get(f), label, where)
         if row["ref_corrected"] is None:
             row["ref_corrected"] = row["ref_display"]  # Ａが空欄なら基準温度計の表示をそのまま使う（補正なし）
-        if row["zone"] and row["zone"] not in form["zones"]:
+        if form.get("type") == "heat":
+            row["zone"] = calib_mod.heat_zone(row["zone"])  # 検査温度は行ごとに自由入力（98℃ など）
+            row["min_display"] = 0.1  # 処理後温度の欄なし（補正温度をそのまま使う）
+        elif row["zone"] and row["zone"] not in form["zones"]:
             abort(400, f"{where}: 検査温度は {'・'.join(form['zones'])} から選んでください")
         if row["min_display"] is not None and row["min_display"] not in form["min_displays"]:
             abort(400, f"{where}: 最小表示は 0.1・0.5・1.0 から選んでください")
@@ -1830,10 +1894,20 @@ def calib_values(conn, d):
     extra = d.get("extra") or {}
     extra = {k: blank_to_none(norm(str(extra.get(k) or "")).strip()) for k, _ in form["extra_fields"]}
     v["extra"] = json.dumps({k: x for k, x in extra.items() if x}, ensure_ascii=False) or None
-    if form.get("type", "temp") in ("temp", "dt"):
+    if form.get("type", "temp") in ("temp", "dt", "heat"):
         out_rows = calib_temp_rows(conn, form, d.get("rows"))
         if not out_rows:
             abort(400, "検査結果を 1 台以上入れてください")
+    elif form.get("type") == "magnet":
+        insts = {r["id"]: dict(r) for r in conn.execute("SELECT id, no, purpose, capacity FROM instruments WHERE kind=?", (form["kind"],))}
+        try:
+            out_rows = calib_mod.build_magnet_rows(form, d.get("rows"), insts)
+            spares = calib_mod.build_magnet_spares(form, (d.get("extra") or {}).get("spares"))
+        except ValueError as e:
+            abort(400, str(e))
+        if not out_rows:
+            abort(400, "ガウス数を 1 か所以上入れてください")
+        v["extra"] = json.dumps({**_json(v["extra"]), **({"spares": spares} if spares else {})}, ensure_ascii=False) if spares else v["extra"]
     elif form.get("type") == "scale":
         insts = {r["id"]: dict(r) for r in conn.execute("SELECT id, no, capacity, division FROM instruments WHERE kind=?", (form["kind"],))}
         try:
@@ -1861,16 +1935,21 @@ def v_form(form):
 def calib_save(conn, cal_id, form, v, out_rows):
     conn.execute("DELETE FROM calibration_rows WHERE calibration_id=?", (cal_id,))
     conn.execute("DELETE FROM instrument_events WHERE calibration_id=?", (cal_id,))
-    temp = form.get("type", "temp") in ("temp", "dt", "scale")  # 測定機器につながる行（履歴に「校正」を残す）
+    temp = form.get("type", "temp") in ("temp", "dt", "scale", "heat", "magnet")  # 測定機器につながる行（履歴に「校正」を残す）
     scale = form.get("type") == "scale"
     for r in out_rows:
-        note = calib_mod.scale_event_note(r) if scale else calib_mod.event_note(r) if temp else None
+        note = (calib_mod.scale_event_note(r) if scale else calib_mod.magnet_event_note(r) if form.get("type") == "magnet"
+                else calib_mod.event_note(r) if temp else None)
         if scale:  # 使った分銅を次の検査の初期値にする
             w = {f"w{i}": r["data"].get(f"w{i}") for i in (1, 2, 3)}
             if any(w.values()):
                 conn.execute("INSERT INTO calib_presets(form, instrument_id, data) VALUES (?,?,?) "
                              "ON CONFLICT(form, instrument_id) DO UPDATE SET data=excluded.data",
                              (v_form(form), r["instrument_id"], json.dumps(w, ensure_ascii=False)))
+        if form.get("type") == "heat" and r.get("zone"):  # 検査温度を次の検査の初期値にする
+            conn.execute("INSERT INTO calib_presets(form, instrument_id, data) VALUES (?,?,?) "
+                         "ON CONFLICT(form, instrument_id) DO UPDATE SET data=excluded.data",
+                         (v_form(form), r["instrument_id"], json.dumps({"zone": r["zone"]}, ensure_ascii=False)))
         r = {**r, "data": json.dumps(r["data"], ensure_ascii=False)} if "data" in r else r
         conn.execute(f"INSERT INTO calibration_rows(calibration_id, {', '.join(r)}) VALUES (?, {', '.join('?' * len(r))})",
                      (cal_id, *r.values()))
@@ -1881,7 +1960,7 @@ def calib_save(conn, cal_id, form, v, out_rows):
                 (r["instrument_id"], v["inspected_on"], note, v["inspector"] or v["approved_staff"] or request_user(), cal_id))
     ok = sum(r["result"] == "合" for r in out_rows)
     ng = sum(r["result"] == "否" for r in out_rows)
-    unit = "件" if form.get("type") == "dt" else "台" if temp else "件"  # デジタル温度計は 1 台 2 行のものがあるので「件」
+    unit = "件" if form.get("type") == "dt" else "か所" if form.get("type") == "magnet" else "台" if temp else "件"  # デジタル温度計は 1 台 2 行のものがあるので「件」
     if form.get("type") == "conveyor":
         detail = f"判定 {v['result'] or '未判定'}（{len(out_rows)}回測定）"
     else:
@@ -1930,11 +2009,21 @@ def calib_print_rows(conn, form, cal_id=None):
         for r in by_inst.values():  # 記録のあとで廃棄にした秤など
             out.append({**r, "data": _json(r["data"])})
         return out
+    if form.get("type") == "magnet":  # マグネット: 全か所（台帳の並び）に記録を重ねる
+        by_inst = {r["instrument_id"]: r for r in saved}
+        out = []
+        for i in magnet_instruments(conn, form):
+            r = by_inst.pop(i["id"], None)
+            out.append({**i, "instrument_id": i["id"], "data": _json(r["data"]) if r else {}, "result": r["result"] if r else None})
+        for r in by_inst.values():  # 記録のあとで廃棄にした場所など
+            i = _row(conn, "SELECT no, plant, process, purpose, capacity, maker, purchased_raw, division FROM instruments WHERE id=?", r["instrument_id"])
+            out.append({**r, **(i or {}), "data": _json(r["data"])})
+        return out
     if form.get("type") == "dt":  # 様式の行に記録を重ねる（sort_order = 行の番号）
         by_idx = {r["sort_order"]: r for r in saved}
         return [{**ln, **({k: v for k, v in by_idx[ln["idx"]].items() if k not in ("no", "plant", "type")} if ln["idx"] in by_idx else {})}
                 for ln in calib_mod.resolve_lines(conn, form)]
-    if form.get("type", "temp") != "temp":
+    if form.get("type", "temp") not in ("temp", "heat"):
         for r in saved:
             r["data"] = _json(r.get("data"))
         return saved
@@ -1942,6 +2031,10 @@ def calib_print_rows(conn, form, cal_id=None):
     insts = rows(conn.execute(
         "SELECT id AS instrument_id, no, plant, type FROM instruments WHERE kind=? AND status NOT IN ('廃棄','欠番') "
         "ORDER BY sort_order IS NULL, sort_order, id", (form["kind"],)))
+    if form.get("type") == "heat":  # 記録のない行にも検査温度の初期値（紙に印字の 98℃ など）を出す
+        presets = {r["instrument_id"]: _json(r["data"]) for r in conn.execute("SELECT instrument_id, data FROM calib_presets WHERE form=?", (v_form(form),))}
+        for i in insts:
+            i["zone"] = presets.get(i["instrument_id"], {}).get("zone")
     ordered = [by_inst.pop(i["instrument_id"], i) for i in insts]  # 機器の並び順（管理番号順）に
     return ordered + list(by_inst.values())  # 記録のあとで廃棄にした機器などは最後に
 
@@ -2054,6 +2147,8 @@ def dashboard():
         uncertain_count=uncertain,
         equipment_count=conn.execute("SELECT COUNT(*) FROM equipment e WHERE status!='廃止'" + cond, args).fetchone()[0],
         losses_pending=conn.execute("SELECT COUNT(*) FROM losses WHERE equipment_confirmed = 0").fetchone()[0],
+        ringi_open=conn.execute(f"SELECT COUNT(*) FROM ringi WHERE status IN ({','.join('?' * len(ringi_mod.OPEN_STATUSES))})",
+                                ringi_mod.OPEN_STATUSES).fetchone()[0],
     )
 
 
@@ -2407,6 +2502,370 @@ def losses_export():
     return Response(loss_mod.export_workbook(db(), a["from"], a["to"]).getvalue(),
                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f"attachment; filename=losses.xlsx; filename*=UTF-8''{quote(name)}"})
+
+
+# ---------------------------------------------------------------- 稟議（稟議書関連書類。ルール・書類の様式は ringi.py）
+RINGI_TEXT = ["dept_code", "ringi_no", "title", "plant", "dept", "status", "drafted_on", "decided_on", "decision_no", "decision_result",
+              "registration_no", "registered_on", "report_required", "budget_type", "budget_month", "contract_required", "purpose",
+              "summary", "vendor", "invest_class", "delivery_date", "acceptance_month", "payment", "payment_note", "attachments",
+              "opinion", "note"]
+RINGI_INT = ["budget_amount", "discount", "attach_pages", "custom_spec", "machine_contract", "nda_required", "disposal"]
+RINGI_JSON = ["items", "circulation", "skip_stamps", "capex", "docs"]
+RINGI_DOC_KEYS = {"mokuromi", "env", "acceptance", "order", "completion", "contract", "nda"}
+
+
+def ringi_company(conn):
+    r = conn.execute("SELECT value FROM app_settings WHERE key='ringi_company'").fetchone()
+    try:
+        saved = json.loads(r["value"]) if r else {}
+    except ValueError:
+        saved = {}
+    return ringi_mod.DEFAULT_COMPANY | {k: v for k, v in saved.items() if k in ringi_mod.DEFAULT_COMPANY}
+
+
+def ringi_out(conn, row, full=True):
+    r = dict(row)
+    for k in RINGI_JSON:
+        try:
+            r[k] = json.loads(r[k]) if r.get(k) else None
+        except ValueError:
+            r[k] = None
+    r["items"] = r["items"] or []
+    r["circulation"] = r["circulation"] or []
+    r["docs"] = r["docs"] or {}
+    r["equipment"] = rows(conn.execute(
+        """SELECT e.id, e.code, COALESCE(e.nickname, e.name) AS name, e.area, e.status, x.record_id
+           FROM ringi_equipment x JOIN equipment e ON e.id = x.equipment_id WHERE x.ringi_id = ? ORDER BY e.code, e.id""", (r["id"],)))
+    if full:
+        r["files"] = rows(conn.execute("SELECT * FROM ringi_files WHERE ringi_id=? ORDER BY id", (r["id"],)))
+        r["required_docs"] = ringi_mod.required_docs(r)
+        r["default_docs"] = ringi_mod.default_docs(r)
+        r["warnings"] = ringi_mod.warnings(r)
+        r["route"] = ringi_mod.flow_route(r.get("amount"), r.get("budget_type"))
+        r["skip_stamps_effective"] = ringi_mod.stamp_skips(r)
+        r["contract_suggest"] = ringi_mod.contract_suggest(r)
+        r["stamp_tax"] = ringi_mod.stamp_tax(r.get("amount"))
+    return r
+
+
+def ringi_get_row(conn, ringi_id):
+    x = conn.execute("SELECT * FROM ringi WHERE id=?", (ringi_id,)).fetchone()
+    if not x:
+        abort(404, "稟議が見つかりません")
+    return x
+
+
+def ringi_values(d, old=None):
+    """画面から来た値をそろえる。明細の金額・投資金額・決裁区分はここで計算する。"""
+    v = {}
+    try:
+        for f in RINGI_TEXT:
+            if f in d:
+                val = d[f]
+                v[f] = blank_to_none(val.strip() if isinstance(val, str) else val)
+        for f in RINGI_INT:
+            if f in d:
+                val = d[f]
+                if isinstance(val, bool):
+                    val = int(val)
+                v[f] = None if val in ("", None) else int(float(norm(str(val)).replace(",", "")))
+        for f in ("drafted_on", "decided_on", "registered_on", "delivery_date"):
+            if v.get(f):
+                dt.date.fromisoformat(v[f])
+        for f in ("budget_month", "acceptance_month"):
+            if v.get(f) and not re.fullmatch(r"\d{4}-\d{2}", v[f]):
+                raise ValueError(f"{f} は YYYY-MM で入れてください")
+        if "items" in d:
+            items = []
+            for i in d.get("items") or []:
+                it = {k: blank_to_none(str(i.get(k)).strip() if i.get(k) is not None else None) for k in ("desc", "qty", "unit", "unit_price", "amount")}
+                for k in ("qty", "unit_price", "amount"):
+                    if it[k] is not None:
+                        it[k] = float(norm(it[k]).replace(",", ""))
+                if it["qty"] is not None and it["unit_price"] is not None:
+                    it["amount"] = it["qty"] * it["unit_price"]
+                for k in ("unit_price", "amount"):
+                    if it[k] is not None:
+                        it[k] = int(round(it[k]))
+                if it["qty"] is not None and float(it["qty"]).is_integer():
+                    it["qty"] = int(it["qty"])
+                if any(it[k] is not None for k in ("desc", "qty", "unit_price", "amount")):
+                    items.append(it)
+            v["items"] = items
+        if "circulation" in d:
+            circ = []
+            for c in d.get("circulation") or []:
+                c = {"dept": (c.get("dept") or "").strip(), "date": c.get("date") or None}
+                if c["date"]:
+                    dt.date.fromisoformat(c["date"])
+                if c["dept"] or c["date"]:
+                    circ.append(c)
+            v["circulation"] = circ
+        if "skip_stamps" in d:
+            s = d["skip_stamps"]
+            keys = {k for k, _ in ringi_mod.STAMPS}
+            v["skip_stamps"] = None if s is None else [k for k in s if k in keys]
+        if "capex" in d:
+            v["capex"] = d["capex"] if isinstance(d["capex"], dict) else None
+    except (ValueError, TypeError, AttributeError) as e:
+        abort(400, f"入力値が不正です: {e}")
+    for f, opts in (("status", ringi_mod.STATUSES), ("purpose", ringi_mod.PURPOSES), ("invest_class", ringi_mod.INVEST_CLASSES),
+                    ("budget_type", ["予算内", "予算外"]), ("payment", ringi_mod.PAYMENTS), ("decision_result", ringi_mod.DECISIONS),
+                    ("report_required", ["要", "不要"]), ("contract_required", ["要", "不要"]), ("attachments", ["有", "無"])):
+        if v.get(f) and v[f] not in opts:
+            abort(400, f"{f} の値が不正です: {v[f]}")
+    merged = (dict(old) if old else {}) | v
+    if "items" in v or "discount" in v:
+        items = v["items"] if "items" in v else json.loads(merged.get("items") or "[]")
+        v["amount"] = ringi_mod.amount_of({"items": items, "discount": merged.get("discount")})
+    amount = v.get("amount", merged.get("amount"))
+    v["approval_level"] = ringi_mod.approval_level(amount, merged.get("budget_type"))
+    return v
+
+
+def ringi_save_json(v):
+    return {k: (json.dumps(x, ensure_ascii=False) if k in RINGI_JSON and x is not None else x) for k, x in v.items()}
+
+
+def ringi_set_equipment(conn, ringi_id, ids):
+    """紐づける設備をそろえる。外した設備の作業記録は設備の履歴として残す（つながりだけ外す）。"""
+    ids = {int(i) for i in ids or [] if str(i).strip()}
+    cur = {r[0] for r in conn.execute("SELECT equipment_id FROM ringi_equipment WHERE ringi_id=?", (ringi_id,))}
+    for eq_id in cur - ids:
+        conn.execute("DELETE FROM ringi_equipment WHERE ringi_id=? AND equipment_id=?", (ringi_id, eq_id))
+    for eq_id in ids - cur:
+        if not conn.execute("SELECT 1 FROM equipment WHERE id=?", (eq_id,)).fetchone():
+            abort(400, "紐づける設備が見つかりません")
+        conn.execute("INSERT INTO ringi_equipment(ringi_id, equipment_id) VALUES (?, ?)", (ringi_id, eq_id))
+
+
+def ringi_sync_records(conn, ringi_id, old_r=None):
+    """検収完了なら、紐づけた設備ごとに作業記録（工事）を作る。作ったあとで稟議を直したら、変わった項目だけ作業記録に反映する。"""
+    r = ringi_out(conn, ringi_get_row(conn, ringi_id), full=False)
+    links = r["equipment"]
+    if r.get("status") != "検収完了" or not links:
+        return 0
+    new_vals = ringi_mod.record_values(r, len(links))
+    old_vals = ringi_mod.record_values(old_r, len(old_r["equipment"]) or 1) if old_r else None
+    made = 0
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    for e in links:
+        rec = conn.execute("SELECT * FROM records WHERE id=?", (e["record_id"],)).fetchone() if e["record_id"] else None
+        if not rec:
+            vals = new_vals | {"equipment_id": e["id"], "source": "ringi"}
+            rid = conn.execute(f"INSERT INTO records({','.join(vals)}) VALUES ({','.join('?' * len(vals))})", list(vals.values())).lastrowid
+            conn.execute("UPDATE ringi_equipment SET record_id=? WHERE ringi_id=? AND equipment_id=?", (rid, ringi_id, e["id"]))
+            made += 1
+        elif old_vals:
+            changed = {k: new_vals[k] for k in new_vals if new_vals[k] != old_vals.get(k) and rec[k] == old_vals.get(k)}
+            if changed:
+                changed["updated_at"] = now
+                conn.execute(f"UPDATE records SET {', '.join(k + '=?' for k in changed)} WHERE id=?", [*changed.values(), rec["id"]])
+    return made
+
+
+def ringi_query(conn, a):
+    sql, params = "SELECT * FROM ringi WHERE 1=1", []
+    if a.get("status"):
+        sts = a["status"].split(",")
+        sql += f" AND status IN ({','.join('?' * len(sts))})"
+        params += sts
+    if a.get("equipment_id"):
+        sql += " AND id IN (SELECT ringi_id FROM ringi_equipment WHERE equipment_id=?)"
+        params.append(a["equipment_id"])
+    if a.get("from"):
+        sql += " AND COALESCE(drafted_on, substr(created_at, 1, 10)) >= ?"
+        params.append(a["from"])
+    if a.get("to"):
+        sql += " AND COALESCE(drafted_on, substr(created_at, 1, 10)) <= ?"
+        params.append(a["to"])
+    if a.get("area"):  # 設備を紐づけていない稟議はどのエリアでも出す
+        sql += """ AND (id NOT IN (SELECT ringi_id FROM ringi_equipment)
+                        OR id IN (SELECT x.ringi_id FROM ringi_equipment x JOIN equipment e ON e.id = x.equipment_id WHERE e.area = ?))"""
+        params.append(a["area"])
+    sql += " ORDER BY COALESCE(drafted_on, substr(created_at, 1, 10)) DESC, id DESC"
+    return [ringi_out(conn, x, full=False) for x in conn.execute(sql, params).fetchall()]
+
+
+@app.get("/api/ringi/meta")
+def ringi_meta():
+    conn = db()
+
+    def used(col):
+        return [r[0] for r in conn.execute(
+            f"SELECT {col} FROM ringi WHERE COALESCE({col}, '') != '' GROUP BY {col} ORDER BY COUNT(*) DESC, {col} LIMIT 60")]
+    depts = [r[0] for r in conn.execute(
+        """SELECT d FROM (SELECT json_extract(c.value, '$.dept') AS d FROM ringi, json_each(COALESCE(ringi.circulation, '[]')) c)
+           WHERE COALESCE(d, '') != '' GROUP BY d ORDER BY COUNT(*) DESC LIMIT 40""")]
+    vendors = used("vendor") + [r[0] for r in conn.execute("SELECT name FROM vendors ORDER BY name")]
+    m = ringi_mod
+    return jsonify(
+        statuses=m.STATUSES, open_statuses=m.OPEN_STATUSES, purposes=m.PURPOSES, invest_classes=m.INVEST_CLASSES,
+        mokuromi_items=m.MOKUROMI_ITEMS, payments=m.PAYMENTS, decisions=m.DECISIONS, file_kinds=m.FILE_KINDS,
+        stamps=m.STAMPS, default_skip=m.DEFAULT_SKIP, docs=m.DOCS, doc_order=m.DOC_ORDER,
+        approval_limits=m.APPROVAL_LIMITS, approval_table=m.APPROVAL_TABLE, flow=m.FLOW,
+        check_cols=m.CHECK_COLS, check_sheet=list(m.CHECK_SHEET.items()), check_row=m.CHECK_ROW, purpose_note=m.PURPOSE_NOTE,
+        mokuromi_guide=m.MOKUROMI_GUIDE, ringi_items=m.RINGI_ITEMS, contract_rules=m.CONTRACT_RULES, stamp_tax=m.STAMP_TAX,
+        capex_steps=m.CAPEX_STEPS, capex_text=m.CAPEX_TEXT,
+        company=ringi_company(conn), company_labels=m.COMPANY_LABELS,
+        dept_codes=used("dept_code"), depts=used("dept"), plants=used("plant"), circ_depts=depts,
+        vendors=list(dict.fromkeys(vendors)),
+        template_ok=os.path.exists(m.TEMPLATE),
+    )
+
+
+@app.put("/api/ringi/company")
+def ringi_company_update():
+    d, conn = body(), db()
+    v = {k: str(d.get(k) or "").strip() for k in ringi_mod.DEFAULT_COMPANY}
+    conn.execute("INSERT INTO app_settings(key, value) VALUES ('ringi_company', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                 (json.dumps(v, ensure_ascii=False),))
+    conn.commit()
+    return jsonify(ok=True, company=ringi_company(conn))
+
+
+@app.post("/api/ringi/capex")
+def ringi_capex():
+    """資本的支出か修繕費かの判定（answers と金額から結論を出す）。"""
+    d = body()
+    amount = d.get("amount")
+    return jsonify(ringi_mod.capex_judge(d.get("answers") or {}, int(amount) if amount not in (None, "") else None))
+
+
+@app.get("/api/ringi")
+def ringi_list():
+    return jsonify(ringi_query(db(), request.args))
+
+
+@app.get("/api/ringi/export.xlsx")
+def ringi_ledger_export():
+    rs = ringi_query(db(), request.args)
+    name = f"稟議一覧_{dt.date.today().strftime('%Y%m%d')}.xlsx"
+    return Response(ringi_mod.export_ledger(rs).getvalue(),
+                    mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f"attachment; filename=ringi.xlsx; filename*=UTF-8''{quote(name)}"})
+
+
+@app.get("/api/ringi/<int:ringi_id>")
+def ringi_get(ringi_id):
+    conn = db()
+    return jsonify(ringi_out(conn, ringi_get_row(conn, ringi_id)))
+
+
+@app.post("/api/ringi")
+def ringi_create():
+    d, conn = body(), db()
+    v = ringi_values(d)
+    if not v.get("title"):
+        abort(400, "件名は必須です")
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    v |= {"status": v.get("status") or "起案中", "plant": v.get("plant") or ringi_company(conn)["plant"],
+          "author": request_user(), "created_at": now,
+          "docs": {k: x for k, x in (d.get("docs") or {}).items() if k in RINGI_DOC_KEYS and isinstance(x, dict)}}
+    v = ringi_save_json(v)
+    rid = conn.execute(f"INSERT INTO ringi({','.join(v)}) VALUES ({','.join('?' * len(v))})", list(v.values())).lastrowid
+    if "equipment_ids" in d:
+        ringi_set_equipment(conn, rid, d["equipment_ids"])
+    made = ringi_sync_records(conn, rid)
+    conn.commit()
+    return jsonify(id=rid, records_made=made), 201
+
+
+@app.put("/api/ringi/<int:ringi_id>")
+def ringi_update(ringi_id):
+    d, conn = body(), db()
+    old = ringi_get_row(conn, ringi_id)
+    old_r = ringi_out(conn, old, full=False)
+    if "docs" in d:  # 書類ごとの項目は、送られた書類だけ差し替える（ほかの書類の入力は残す）
+        docs = old_r["docs"] | {k: x for k, x in (d.get("docs") or {}).items() if k in RINGI_DOC_KEYS and isinstance(x, dict)}
+        d = d | {"docs": docs}
+    v = ringi_values(d, old)
+    if "title" in v and not v["title"]:
+        abort(400, "件名は必須です")
+    if "docs" in d:
+        v["docs"] = d["docs"]
+    v["updated_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    v = ringi_save_json(v)
+    conn.execute(f"UPDATE ringi SET {', '.join(k + '=?' for k in v)} WHERE id=?", [*v.values(), ringi_id])
+    if "equipment_ids" in d:
+        ringi_set_equipment(conn, ringi_id, d["equipment_ids"])
+    made = ringi_sync_records(conn, ringi_id, old_r)
+    conn.commit()
+    note_activity(detail=" ".join(filter(None, [old_r.get("title"), f"→ {v['status']}" if v.get("status") and v["status"] != old_r.get("status") else None])))
+    return jsonify(ok=True, records_made=made)
+
+
+@app.delete("/api/ringi/<int:ringi_id>")
+def ringi_delete(ringi_id):
+    conn = db()
+    conn.execute("DELETE FROM ringi_equipment WHERE ringi_id=?", (ringi_id,))  # 作った作業記録は設備の履歴として残す
+    conn.execute("DELETE FROM ringi_files WHERE ringi_id=?", (ringi_id,))      # ファイル本体はバックアップから戻せるよう残す
+    conn.execute("DELETE FROM ringi WHERE id=?", (ringi_id,))
+    conn.commit()
+    return jsonify(ok=True)
+
+
+@app.post("/api/ringi/<int:ringi_id>/files")
+def ringi_file_upload(ringi_id):
+    conn = db()
+    ringi_get_row(conn, ringi_id)
+    kind = request.form.get("kind") or "その他"
+    if kind not in ringi_mod.FILE_KINDS:
+        abort(400, "添付の種類が不正です")
+    saved = save_uploaded_files()
+    conn.executemany("INSERT INTO ringi_files(ringi_id, kind, file, name, size, created_at) VALUES (?,?,?,?,?,?)",
+                     [(ringi_id, kind, *s) for s in saved])
+    conn.commit()
+    return jsonify(ok=True, count=len(saved)), 201
+
+
+@app.delete("/api/ringi-files/<int:file_id>")
+def ringi_file_delete(file_id):
+    conn = db()
+    conn.execute("DELETE FROM ringi_files WHERE id=?", (file_id,))  # 本体はほかでも使っていることがあるので残す
+    conn.commit()
+    return jsonify(ok=True)
+
+
+def ringi_docs_arg(r):
+    keys = [k for k in (request.args.get("docs") or "").split(",") if k in ringi_mod.DOCS]
+    return [k for k in ringi_mod.DOC_ORDER if k in keys] if keys else (r and ringi_mod.default_docs(r)) or ["ringi"]
+
+
+@app.get("/print/ringi/<int:ringi_id>")
+def ringi_print(ringi_id):
+    conn = db()
+    r = ringi_out(conn, ringi_get_row(conn, ringi_id))
+    return Response(ringi_mod.render_print(r, ringi_docs_arg(r), ringi_company(conn)), mimetype="text/html")
+
+
+@app.get("/print/ringi/blank")
+def ringi_print_blank():
+    """白紙の様式（手書き用）。"""
+    return Response(ringi_mod.render_print({}, ringi_docs_arg(None), ringi_company(db()), blank=True), mimetype="text/html")
+
+
+@app.get("/api/ringi/<int:ringi_id>/export.xlsx")
+def ringi_export(ringi_id):
+    conn = db()
+    r = ringi_out(conn, ringi_get_row(conn, ringi_id))
+    try:
+        buf = ringi_mod.export_workbook(r, ringi_docs_arg(r), ringi_company(conn))
+    except FileNotFoundError as e:
+        abort(400, str(e))
+    name = f"稟議書類_{ringi_mod.short_no(r) or r['id']}_{(r.get('title') or '')[:30]}.xlsx"
+    return Response(buf.getvalue(), mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f"attachment; filename=ringi.xlsx; filename*=UTF-8''{quote(name)}"})
+
+
+@app.get("/api/ringi/blank.xlsx")
+def ringi_export_blank():
+    try:
+        buf = ringi_mod.export_workbook({}, ringi_docs_arg(None), ringi_company(db()), blank=True)
+    except FileNotFoundError as e:
+        abort(400, str(e))
+    return Response(buf.getvalue(), mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f"attachment; filename=ringi_blank.xlsx; filename*=UTF-8''{quote('稟議書類_白紙.xlsx')}"})
 
 
 @app.errorhandler(400)

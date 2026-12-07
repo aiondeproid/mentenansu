@@ -22,6 +22,7 @@ import threading
 
 import xlrd
 from openpyxl import Workbook
+from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -323,6 +324,18 @@ BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 HEAD_FILL = PatternFill("solid", fgColor="DDEBF7")
 REQ_FILL = PatternFill("solid", fgColor="FCE4D6")
 CALC_FILL = PatternFill("solid", fgColor="F2F2F2")
+NOTE_FILL = PatternFill("solid", fgColor="FFFF00")
+# 元のシートの見出しのメモ（4 行目）と、図形（テキストボックス）で書かれていた記入の注意
+HEAD_NOTES = {
+    "plant": "工場名を記入して下さい。",
+    "product_class": "工場の分類分けに使用\n例）第一工場（課）\n例）ハンバーグ（中分類）",
+    "equipment_text": "不具合があった機械名を記入\n\n前月などを確認してバラバラにならないようA成型機など同じように記入をお願いします。\n"
+                      "また、英数字は半角に合わすようお願いします。",
+}
+# 2 行目の M〜R 列に常に見えるように出す（元は品名の上にあったテキストボックス）
+SHEET_NOTE = ("関西では、不良発生率４％以上（今年度目標２％以下の倍）、かつ１００Kｇ以上について記載\n"
+              "・停止時間10分以上で記入とする。 (26.5.28より20分から日東統一の10分以上に統一）")
+SHEET_NOTE_COLS = (13, 18)  # M〜R（1 始まり）
 
 
 def _month_title(ym):
@@ -414,6 +427,16 @@ def _write_month(ws, rows):
     for c in sums:
         ws.cell(2, c + 1).number_format = "#,##0.##"
         ws.cell(2, c + 1).font = Font(bold=True)
+    for c, (f, *_rest) in enumerate(XLS_COLS, start=1):
+        if f in HEAD_NOTES:
+            ws.cell(4, c).comment = Comment(HEAD_NOTES[f], "ロス調査シート", width=260, height=130)
+    c1, c2 = SHEET_NOTE_COLS
+    note = ws.cell(2, c1, SHEET_NOTE)
+    note.fill = NOTE_FILL
+    note.font = Font(color="FF0000", size=10)
+    note.alignment = Alignment(vertical="center", wrap_text=True)
+    ws.merge_cells(start_row=2, start_column=c1, end_row=2, end_column=c2)
+    ws.row_dimensions[2].height = 42
     ws.row_dimensions[4].height = 48
     ws.freeze_panes = "D5"
 

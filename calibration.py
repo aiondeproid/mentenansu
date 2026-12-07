@@ -10,10 +10,14 @@
       - 秤           … scale    「秤の校正」（秤の校正 原紙.xls の原紙シート。行 = 測定機器「秤量器」、分銅の初期値は原紙から）
       - タイマー     … timer    「CCPモニタリングに用いるタイマーの校正記録」（NE-023-001）
       - 蒸煮コンベア … conveyor 「蒸煮コンベア速度校正記録」（NE-023-002）
+      - 加熱装置（蒸煮BOX）・加熱装置（たれ） … heat 「加熱装置に付属している温度計の検査記録書」（76F-102-器-009-05。
+        加熱装置温度計の検査記録書.xls の「蒸煮BOX」「たれ」シート。行 = 測定機器「蒸煮BOX温度計」「たれ温度計」、python calibration.py で登録）
     temp は 1 行 = 測定機器 1 台（calibration_rows の列）。dt も同じ列を使うが、行は FORMS の entries で決め打ち
     （1 台に高温側・低温側の 2 行があるものがある。sort_order = 行の番号で、保存した行と様式の行を突き合わせる）。timer・conveyor は機器に結びつかない行で、中身は calibration_rows.data（JSON）。
     様式を増やすときは FORMS に足す。印刷は render_print（紙の記録書と同じ並び）。
 
+    加熱装置（heat）: temp と同じく 1 行 = 測定機器 1 台。処理後温度の欄はなく（最小表示 0.1 扱い）、器差 = 検査温度計の表示 − 基準温度計の補正温度。
+      ±1.0℃以下なら合（dt と同じ境目）。検査温度は行ごとに入れる（蒸煮BOX は記録書の 98℃ が初期値。前回の値を次回の初期値にする = calib_presets）
     デジタル温度計（dt）: 器差 = ｂ − ａ（ランクB の低温側は四捨五入等の処理後のａ）。±1.0℃以下なら合、超えたら否
       （庫内温度計の「±2.0℃未満なら合」とは境目の扱いが逆。limit_inclusive）
     タイマー: 差異 = 実測時間② − 設定時間①（秒）。±2.00 秒以内なら合
@@ -32,6 +36,7 @@
 import argparse
 import datetime as dt
 import html
+import json
 import os
 import re
 import sys
@@ -138,8 +143,63 @@ FORMS["秤"] = {
     "approvals": [["approved_qc", "品管"], ["approved_staff", "実施者"]],
     "preset_seed": {"file": "秤の校正 原紙.xls", "sheet": "原紙"},  # 秤ごとの分銅の初期値（python calibration.py で取り込む）
 }
+
+HEAT_DAILY = ["温度計の本体やセンサー部に性能を左右するような損傷がないこと。",
+              "電源をONにしたとき、表示に欠けがなく、室温が表示されていること。"]
+HEAT_COMMON = {
+    "type": "heat", "has_inspector": True, "limit": 1.0, "limit_inclusive": True,
+    "print_title": "加熱装置に付属している温度計の検査記録書", "code": "76F-102-器-009-05",
+    "min_displays": [0.1], "daily_items": HEAT_DAILY,
+    "reference_label": "使用基準器", "reference_options": ["温度校正装置(Dry-Well Model-9140)", "検査済みデジタル温度計"],
+    "reference_kind": "温度計",  # 「検査済みデジタル温度計」の台帳№の候補
+    "extra_fields": [["ref_no", "台帳№（検査済みデジタル温度計）"]],
+    "note_label": "メモ",
+    "action_label": "加熱装置に付属している温度計定期検査不合格時の処置記録の№",
+    "approvals": [["approved_manager", "工場長"], ["approved_qc", "品管"]],
+}
+FORMS["加熱装置（蒸煮BOX）"] = {
+    **HEAT_COMMON,
+    "title": "加熱装置に付属している温度計の検査記録書（蒸煮BOX）",
+    "kind": "蒸煮BOX温度計",
+    "kind_labels": {"plant": "ライン", "type": "計器名"},
+    "plant_label": "ライン", "name_label": "計器名",
+    "no_is_row": True,   # 管理番号の欄がなく、記録書の№ = 機器の№
+    "print_rows": 20,    # 紙の行数（空き行も出す）
+    # line_col: ライン（結合セル。空欄なら上の行と同じ）、temp_col: 検査温度（98℃）
+    "seed": {"file": "加熱装置温度計の検査記録書.xls", "sheet": "蒸煮BOX", "no_col": 1, "line_col": 2, "name_col": 3, "temp_col": 6},
+}
+FORMS["加熱装置（たれ）"] = {
+    **HEAT_COMMON,
+    "title": "加熱装置に付属している温度計の検査記録書（たれ）",
+    "kind": "たれ温度計",
+    "kind_labels": {"plant": "使用エリア", "type": "装置名"},
+    "plant_label": "使用エリア", "name_label": "装置名",
+    "print_rows": 6,
+    "seed": {"file": "加熱装置温度計の検査記録書.xls", "sheet": "たれ", "no_col": 2, "plant_col": 3, "name_col": 4, "temp_col": 6},
+}
+FORMS["マグネットバー"] = {
+    "type": "magnet", "title": "マグネットトラップ　磁力確認記録", "code": "76F-082-015",
+    "kind": "マグネットバー",  # 行 = 測定機器「マグネットバー」（設置場所 1 か所 = 1 行。python calibration.py で記録書から登録）
+    "kind_labels": {"plant": "プラント", "process": "工程名", "purpose": "使用方法（手持/取付）", "capacity": "本数",
+                    "division": "購入時のガウス数"},
+    "has_inspector": True,
+    "limits": {"手持": 3000, "取付": 5000},  # 基準値（ガウス以上で合）。使用方法に「手持」とあれば手持、それ以外は取付
+    "new_limit": 10000,                       # 新規購入時
+    "max_bars": 8,                            # 記録書の下の表は 1〜8 本
+    "criteria": ["手持使用３０００ガウス以上 /設備取付５０００ガウス以上", "新規購入時は１０，０００ガウス以上"],
+    "notes": [["注1)", "ガウス数（実測/本毎）：①単/複かかわらず、１本ごとの最高値を記載する。   ②複数(本数が５本以上の場合は２段に記載する）"],
+              ["", "測定方法はテスラメーター使用手順書に従い、1本4面を計測する。"],
+              ["注2)", "不合格品を交換又は更新した場合は受け入れ時に計測して記録する。"]],
+    "reference_label": "使用計測器", "reference_default": "テスラメーター",
+    "note_label": "メモ",
+    "approvals": [["approved_manager", "工場長"], ["approved_qc", "確認"]],  # 検査員は検査者の欄
+    "spares_default": ["短3本", "長1本", "短新"],  # 予備マグネット（前回の記録があればその名前を使う）
+    "spare_values": 3,
+    "magnet_seed": {"file": "マグネットバー磁力強度記録.xls", "sheet": "テンプレート", "first_row": 6, "last_row": 20},
+}
 # 画面の並び（温度計の様式を先に）
-FORMS = {k: FORMS[k] for k in ["ランクA温度計", "ランクB温度計", "庫内・室温計", "庫内温度計", "秤", "タイマー", "蒸煮コンベア"]}
+FORMS = {k: FORMS[k] for k in ["ランクA温度計", "ランクB温度計", "庫内・室温計", "庫内温度計", "加熱装置（蒸煮BOX）", "加熱装置（たれ）",
+                               "秤", "タイマー", "蒸煮コンベア", "マグネットバー"]}
 for _f in FORMS.values():
     _f.setdefault("extra_fields", [])
     if _f.get("entries"):
@@ -315,16 +375,21 @@ def event_note(row):
 
 # ---------------------------------------------------------------- 記録書に載っている機器の登録
 def read_seed(form):
-    """記録書の xls から (管理番号, 保管庫・作業場名) を読む。"""
+    """記録書の xls から 機器の行を読む。{no, type（保管庫・作業場名 / 計器名）, plant（ライン・使用エリア）, temp（検査温度）} のリスト。"""
     import xlrd
     from db import norm
     cfg = form["seed"]
     sh = xlrd.open_workbook(os.path.join(HERE, cfg["file"])).sheet_by_name(cfg["sheet"])
-    out = []
+    text = lambda r, c: norm(str(sh.cell_value(r, c))).strip() if c is not None and c < sh.ncols else ""
+    out, line = [], ""
     for r in range(sh.nrows):
-        no, name = sh.cell_value(r, cfg["no_col"]), sh.cell_value(r, cfg["name_col"])
-        if isinstance(no, float) and no.is_integer() and str(name).strip():
-            out.append((str(int(no)), norm(str(name)).strip()))
+        no, name = sh.cell_value(r, cfg["no_col"]), text(r, cfg["name_col"])
+        if "line_col" in cfg and isinstance(no, float):
+            line = text(r, cfg["line_col"]) or line  # ライン名は結合セル（先頭の行だけに入っている）
+        if isinstance(no, float) and no.is_integer() and name:
+            temp = re.sub(r"[℃\s]", "", text(r, cfg.get("temp_col")))
+            out.append({"no": str(int(no)), "type": name, "plant": line if "line_col" in cfg else text(r, cfg.get("plant_col")) or None,
+                        "temp": temp or None})
     return out
 
 
@@ -337,15 +402,22 @@ def seed(conn):
         if "seed" not in form:
             continue
         added = 0
-        for n, (no, place) in enumerate(read_seed(form), 1):
+        for n, s in enumerate(read_seed(form), 1):
+            no, place, plant = s["no"], s["type"], s["plant"]
+            area = area_by_place(f"{plant or ''} {place}")
             row = conn.execute("SELECT id FROM instruments WHERE kind=? AND no=?", (form["kind"], no)).fetchone()
             if row:
-                conn.execute("UPDATE instruments SET type=COALESCE(type, ?), sort_order=COALESCE(sort_order, ?) WHERE id=?", (place, n, row[0]))
-                continue
-            conn.execute(
-                "INSERT INTO instruments(kind, no, type, area, status, sort_order, source, updated_at) VALUES (?,?,?,?, '使用中', ?,?,?)",
-                (form["kind"], no, place, area_by_place(place), n, form["seed"]["file"], now))
-            added += 1
+                iid = row[0]
+                conn.execute("UPDATE instruments SET type=COALESCE(type, ?), plant=COALESCE(plant, ?), area=COALESCE(area, ?), "
+                             "sort_order=COALESCE(sort_order, ?) WHERE id=?", (place, plant, area, n, iid))
+            else:
+                iid = conn.execute(
+                    "INSERT INTO instruments(kind, no, type, plant, area, status, sort_order, source, updated_at) VALUES (?,?,?,?,?, '使用中', ?,?,?)",
+                    (form["kind"], no, place, plant, area, n, form["seed"]["file"], now)).lastrowid
+                added += 1
+            if form.get("type") == "heat" and s["temp"]:  # 検査温度（98℃）を初期値に。検査で使った値があればそちらを残す
+                conn.execute("INSERT OR IGNORE INTO calib_presets(form, instrument_id, data) VALUES (?,?,?)",
+                             (name, iid, json.dumps({"zone": heat_zone(s["temp"])}, ensure_ascii=False)))
         result[name] = added
     conn.commit()
     return result
@@ -398,6 +470,10 @@ def render_print(form, cal, rows):
         return render_print_dt(form, cal, rows)
     if form.get("type") == "scale":
         return render_print_scale(form, cal, rows)
+    if form.get("type") == "heat":
+        return render_print_heat(form, cal, rows)
+    if form.get("type") == "magnet":
+        return render_print_magnet(form, cal, rows)
     return render_print_temp(form, cal, rows)
 
 
@@ -547,6 +623,112 @@ def render_print_temp(form, cal, rows):
       <th rowspan="2">庫内温度計<br>表示温度(℃)<br>（Ｂ）</th><th rowspan="2">器差(℃)</th><th rowspan="2">判定</th><th rowspan="2">補正温度</th>
       <th rowspan="2" style="width:30mm">{e(form["action_label"])}</th></tr>
     <tr><th>管理番号</th><th>使用ｴﾘｱ</th><th>{e(form["name_label"])}</th><th>最小表示</th></tr>
+  </thead><tbody>{"".join(body)}</tbody></table>
+  <div class="foot"><span class="memo">{f"メモ：{e(cal.get('note'))}" if cal.get("note") else ""}</span><span>{"" if blank else "設備保全アプリで記録　"}印刷 {printed}</span></div>
+</div></body></html>"""
+
+
+def heat_zone(v):
+    """加熱装置の検査温度の入力 → '98℃'（空欄は None）。数字でなければそのまま（「高温」など）。"""
+    from db import norm
+    t = re.sub(r"[℃\s]", "", norm(str(v or "")))
+    if not t:
+        return None
+    try:
+        return f"{float(t):g}℃"
+    except ValueError:
+        return t
+
+
+def render_print_heat(form, cal, rows):
+    """加熱装置に付属している温度計（A4 横）。rows は機器ごと（記録がなければ空欄。検査温度は初期値を出す）。紙の行数まで空き行を足す。"""
+    e = lambda v: html.escape("" if v is None else str(v))
+    blank = not cal.get("id")
+    d = cal.get("inspected_on")
+    date = f"{int(d[:4])}年 {int(d[5:7])}月 {int(d[8:10])}日" if d else "　　　　年　　　月　　　日"
+    no_is_row = form.get("no_is_row")
+
+    def choice(options, cur):
+        return "・".join(f'<span class="opt{" on" if o == cur else ""}">{o}</span>' for o in options)
+
+    def num(v, sign=False):
+        return f"{e(fmt(v, sign))}℃" if v is not None else "℃"
+
+    rows = list(rows)
+    # 蒸煮BOX: 同じラインが続く行はライン欄を結合する
+    spans = [1] * len(rows)
+    if no_is_row:
+        i = 0
+        while i < len(rows):
+            j = i + 1
+            while j < len(rows) and rows[j].get("plant") and rows[j].get("plant") == rows[i].get("plant"):
+                spans[j] = 0
+                j += 1
+            spans[i] = j - i
+            i = j
+    body = []
+    last_no = 0
+    for n, r in enumerate(rows, 1):
+        daily = {1: "合", 0: "否"}.get(r.get("daily_ok"))
+        try:
+            last_no = max(last_no, int(r.get("no") or 0))
+        except ValueError:
+            pass
+        if no_is_row:
+            plant = f'<td class="l" rowspan="{spans[n - 1]}">{e(r.get("plant"))}</td>' if spans[n - 1] > 1 else "" if spans[n - 1] == 0 else f'<td class="l">{e(r.get("plant"))}</td>'
+            head = f'<td>{e(r.get("no"))}</td>{plant}<td class="l">{e(r.get("type"))}</td>'
+        else:
+            head = f'<td>{n}</td><td>{e(r.get("no"))}</td><td class="l">{e(r.get("plant"))}</td><td class="l">{e(r.get("type"))}</td>'
+        zone = r.get("zone")
+        body.append(f"""<tr>{head}
+          <td>{choice(["合", "否"], daily)}</td><td>{e(zone) if zone else "℃"}</td>
+          <td class="n">{num(r.get("ref_display"))}</td><td class="n">{num(r.get("ref_corrected"))}</td>
+          <td class="n">{num(r.get("inst_display"))}</td><td class="n">{num(r.get("error"), True)}</td>
+          <td>{choice(["合", "否"], r.get("result"))}</td>
+          <td class="n">{num(r.get("correction"), True)}</td><td>{e(r.get("action_no"))}</td></tr>""")
+    for k in range(len(rows), max(form.get("print_rows", 0), len(rows))):  # 紙と同じく空き行
+        no = (last_no + k - len(rows) + 1) if no_is_row else k + 1
+        head = f"<td>{no}</td><td></td><td></td>" if no_is_row else f"<td>{no}</td><td></td><td></td><td></td>"
+        body.append(f"""<tr>{head}<td>{choice(["合", "否"], None)}</td><td>℃</td><td class="n">℃</td><td class="n">℃</td>
+          <td class="n">℃</td><td class="n">℃</td><td>{choice(["合", "否"], None)}</td><td class="n">℃</td><td></td></tr>""")
+    stamps = "".join(f"<div><b>{e(label)}</b><span>{e(cal.get(key))}</span></div>" for key, label in form["approvals"])
+    daily_items = "".join(f"<p>({i}) {e(t)}</p>" for i, t in enumerate(form["daily_items"], 1))
+    ref = cal.get("reference")
+    ref_no = (cal.get("extra") or {}).get("ref_no")
+    refs = "".join(f'<div>{"■" if ref == o else "□"}{e(o)}</div>' for o in form["reference_options"])
+    if ref and ref not in form["reference_options"]:
+        refs += f"<div>■{e(ref)}</div>"
+    refs += f'<div>　（台帳№ <span class="u" style="min-width:30mm">{e(ref_no)}</span>）</div>'
+    lim = f"{form['limit']:.1f}"
+    printed = dt.datetime.now().strftime("%Y/%m/%d %H:%M")
+    cols = 2 if no_is_row else 3
+    sub_th = (f'<tr><th>{e(form["plant_label"])}</th><th>{e(form["name_label"])}</th></tr>' if no_is_row
+              else f'<tr><th>管理番号</th><th>{e(form["plant_label"])}</th><th>{e(form["name_label"])}</th></tr>')
+    return f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{e(form["title"])}{" " + e(d) if d else ""}</title><style>{PRINT_CSS}
+.refs div {{ line-height: 1.3; font-size: 9.5pt; }}
+.head .u {{ min-width: 50mm; }}
+table.main tbody tr {{ height: {6.4 if len(body) > 12 else 9}mm; }}
+</style></head><body>
+<div class="bar"><button onclick="window.print()">印刷する</button><button onclick="window.close()">閉じる</button></div>
+<div class="sheet">
+  <div class="top"><div class="code">{e(form["code"])}</div><h1>{e(form.get("print_title") or form["title"])}</h1><div class="stamps">{stamps}</div></div>
+  <div class="head">
+    <div style="display:grid;gap:1.5mm"><div>検査年月日：<span class="u">{date}</span></div><div>検査者：<span class="u">{e(cal.get("inspector"))}</span></div></div>
+    <div style="display:flex;gap:2mm">使用基準器：<div class="refs">{refs}</div></div>
+  </div>
+  <div class="rules">
+    <div><p><b>日常点検項目</b></p>{daily_items}</div>
+    <div><p><b>合否判定基準</b></p>
+      <table><tr><td>器差：±{lim}℃以下</td><td>器差分を補正して使用可能</td></tr><tr><td>器差：±{lim}℃超</td><td>不合格とし、処置する</td></tr></table></div>
+  </div>
+  <table class="main"><thead>
+    <tr><th rowspan="2" style="width:9mm">№</th><th colspan="{cols}">検査温度計</th><th rowspan="2">日常点検<br>項目</th><th rowspan="2">検査温度</th>
+      <th rowspan="2">基準温度計<br>表示(℃)</th><th rowspan="2">基準温度計<br>補正温度(℃)</th><th rowspan="2">検査温度計<br>表示(℃)</th>
+      <th rowspan="2">器差(℃)</th><th rowspan="2">判定</th><th rowspan="2">補正温度</th>
+      <th rowspan="2" style="width:42mm">{e(form["action_label"])}</th></tr>
+    {sub_th}
   </thead><tbody>{"".join(body)}</tbody></table>
   <div class="foot"><span class="memo">{f"メモ：{e(cal.get('note'))}" if cal.get("note") else ""}</span><span>{"" if blank else "設備保全アプリで記録　"}印刷 {printed}</span></div>
 </div></body></html>"""
@@ -925,6 +1107,238 @@ table.main td.no {{ font-weight: bold; }}
 </div></body></html>"""
 
 
+# ---------------------------------------------------------------- マグネットトラップ 磁力確認記録（type: magnet）
+# 行 = 測定機器「マグネットバー」（No・プラント・工程名・使用方法・本数・メーカー・購入年月・購入時のガウス数は台帳から）。
+# 1 本ごとのガウス数（最高値）を入れ、全部が基準値（手持 3000G / 取付 5000G）以上なら合、1 本でも下回れば否。
+# 予備マグネットは機器にせず、記録の extra.spares（[{label, g: [..]}]）に残す（判定なし）。
+def bar_count(text):
+    """「単」→ 1、「複（8本）」「8」→ 8。読めなければ 1。"""
+    from db import norm
+    t = norm(str(text or ""))
+    m = re.search(r"(\d+)", t)
+    return max(1, int(m.group(1))) if m else 1
+
+
+def magnet_limit(form, purpose):
+    return form["limits"]["手持"] if "手持" in (purpose or "") else form["limits"]["取付"]
+
+
+def compute_magnet(form, row, inst):
+    """1 か所分。row["data"] = {g: [本ごとのガウス数], result_manual, action}。判定（手で選んだ合・否が優先）を入れる。"""
+    d = row["data"]
+    limit = magnet_limit(form, inst.get("purpose"))
+    vals = [v for v in d.get("g", []) if v is not None]
+    d["limit"] = limit
+    d["min"] = min(vals) if vals else None
+    if vals and min(vals) < limit:
+        auto = "否"
+    elif vals and len(vals) >= bar_count(inst.get("capacity")):
+        auto = "合"
+    else:
+        auto = None  # 入れていない本がある
+    d["auto"] = auto
+    row["result"] = d.get("result_manual") or auto
+    return row
+
+
+def build_magnet_rows(form, raw_rows, insts):
+    """画面から来た行 → 保存する行（何も入れていない場所は捨てる）。insts = {id: 台帳の行}。"""
+    from db import norm
+    out = []
+    for n, r in enumerate(raw_rows or [], 1):
+        iid = r.get("instrument_id")
+        if iid not in insts:
+            raise ValueError(f"{n}行目: {form['kind']}ではありません")
+        inst = insts[iid]
+        where = f"No.{inst['no']}"
+        bars = min(bar_count(inst.get("capacity")), form["max_bars"])
+        g = [to_num(v, f"{k}本目のガウス数", where) for k, v in enumerate((r.get("g") or [])[:bars], 1)]
+        if any(v is not None and v < 0 for v in g):
+            raise ValueError(f"{where}: ガウス数がマイナスです")
+        while g and g[-1] is None:
+            g.pop()
+        manual = r.get("result_manual") if r.get("result_manual") in ("合", "否") else None
+        action = norm(str(r.get("action") or "")).strip() or None
+        if not g and not manual and not action:
+            continue
+        out.append(compute_magnet(form, {"instrument_id": iid, "sort_order": n,
+                                         "data": {"g": g, "result_manual": manual, "action": action}}, inst))
+    return out
+
+
+def build_magnet_spares(form, raw):
+    """予備マグネット [{label, g}] を整える（名前も数字もない行は捨てる）。"""
+    from db import norm
+    out = []
+    for n, s in enumerate(raw or [], 1):
+        label = norm(str(s.get("label") or "")).strip() or None
+        g = [to_num(v, f"{k}本目のガウス数", f"予備マグネット {label or n}") for k, v in enumerate((s.get("g") or [])[:form["spare_values"]], 1)]
+        while g and g[-1] is None:
+            g.pop()
+        if label or g:
+            out.append({"label": label, "g": g})
+    return out
+
+
+def gauss_text(v):
+    return "" if v is None else f"{v:,.0f}" if float(v).is_integer() else f"{v:,}"
+
+
+def magnet_event_note(row):
+    """測定機器の履歴に残す 1 行（例: 6,790／7,320／… 最低 6,620G 合（基準 5,000G以上））"""
+    d = row["data"]
+    parts = []
+    if d.get("g"):
+        parts.append("／".join(gauss_text(v) if v is not None else "—" for v in d["g"]) + "G")
+    if row.get("result"):
+        parts.append(f"{row['result']}（基準 {gauss_text(d.get('limit'))}G以上）")
+    if d.get("action"):
+        parts.append(f"改善処置：{d['action']}")
+    return " ".join(parts) or None
+
+
+def read_magnet_seed(form):
+    """記録書のテンプレートシートの上の表（No・プラント・工程名・手持/取付・単/複・メーカー・購入年月・購入時のガウス数）。"""
+    import xlrd
+    from db import norm
+    cfg = form["magnet_seed"]
+    sh = xlrd.open_workbook(os.path.join(HERE, cfg["file"])).sheet_by_name(cfg["sheet"])
+    text = lambda r, c: norm(str(sh.cell_value(r, c))).strip()
+    out = []
+    for r in range(cfg["first_row"], cfg["last_row"] + 1):
+        no, process = sh.cell_value(r, 0), text(r, 2)
+        if not (isinstance(no, float) and no.is_integer() and process):
+            continue  # 撤去した場所（No だけ残っている行）は登録しない
+        bought = sh.cell_value(r, 9)
+        bought = (f"{bought:.1f}" if isinstance(bought, float) else norm(str(bought)).strip()) or None
+        gauss = sh.cell_value(r, 10)
+        out.append({"no": str(int(no)), "plant": text(r, 1) or None, "process": process, "purpose": text(r, 3) or None,
+                    "capacity": str(bar_count(text(r, 4))), "maker": text(r, 8) or None, "purchased_raw": bought,
+                    "division": (f"{gauss:.0f}" if isinstance(gauss, float) else norm(str(gauss)).strip()) or None})
+    return out
+
+
+def _purchased_iso(raw):
+    """「1998.2.27」→ 1998-02-27（年月だけ・読めないものは None）。"""
+    m = re.fullmatch(r"(\d{4})\.(\d{1,2})\.(\d{1,2})", raw or "")
+    if not m:
+        return None
+    try:
+        return dt.date(*map(int, m.groups())).isoformat()
+    except ValueError:
+        return None
+
+
+def seed_magnets(conn):
+    """記録書のマグネットを測定機器に登録する。既にある場所（種類 + №）は空欄だけ埋める（アプリで直した値は残す）。"""
+    from instruments import area_by_place
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    result = {}
+    for name, form in FORMS.items():
+        if "magnet_seed" not in form:
+            continue
+        added = 0
+        for n, s in enumerate(read_magnet_seed(form), 1):
+            area = area_by_place(f"{s['plant'] or ''} {s['process']}")
+            row = conn.execute("SELECT id FROM instruments WHERE kind=? AND no=?", (form["kind"], s["no"])).fetchone()
+            cols = ["plant", "process", "purpose", "capacity", "maker", "purchased_raw", "division"]
+            vals = [s[c] for c in cols] + [_purchased_iso(s["purchased_raw"]), area, int(s["no"])]
+            cols += ["purchased", "area", "sort_order"]
+            if row:
+                conn.execute(f"UPDATE instruments SET {', '.join(f'{c}=COALESCE({c}, ?)' for c in cols)} WHERE id=?", (*vals, row[0]))
+            else:
+                conn.execute(f"INSERT INTO instruments(kind, no, {', '.join(cols)}, status, source, updated_at) "
+                             f"VALUES (?, ?, {', '.join('?' * len(cols))}, '使用中', ?, ?)",
+                             (form["kind"], s["no"], *vals, form["magnet_seed"]["file"], now))
+                added += 1
+        result[name] = added
+    conn.commit()
+    return result
+
+
+def render_print_magnet(form, cal, rows):
+    """マグネットトラップ 磁力確認記録（A4 横、紙と同じ並び）。上の表 = 全か所（単は本数 1 のガウス数もここ）、
+    下の表 = 複数本の場所の本ごとのガウス数 ＋ 予備マグネット。"""
+    e = lambda v: html.escape("" if v is None else str(v))
+    blank = not cal.get("id")
+    d = cal.get("inspected_on")
+    date = f"{int(d[:4])}年 {int(d[5:7])}月 {int(d[8:10])}日" if d else "　　　　年　　　月　　　日"
+    stamps = "".join(f"<div><b>{e(label)}</b><span>{e(cal.get(key))}</span></div>"
+                     for key, label in [*form["approvals"], ["inspector", "検査員"]])
+    maxb = form["max_bars"]
+    upper, multi = [], []
+    for r in rows:
+        x = r.get("data") or {}
+        bars = bar_count(r.get("capacity"))
+        g = x.get("g") or []
+        single = gauss_text(g[0]) if bars == 1 and g else ""
+        low = bars == 1 and g and g[0] is not None and g[0] < magnet_limit(form, r.get("purpose"))
+        upper.append(f"""<tr><td>{e(r.get("no"))}</td><td class="l">{e(r.get("plant"))}</td><td class="l">{e(r.get("process"))}</td>
+          <td>{e(r.get("purpose"))}</td><td>{"単" if bars == 1 else f"複（{bars}本）"}</td>
+          <td class="n{' ng' if low else ''}">{e(single)}</td><td>{_choice(["合", "否"], r.get("result"))}</td><td class="l small">{e(x.get("action"))}</td>
+          <td class="l small">{e(r.get("maker"))}</td><td class="small">{e(r.get("purchased_raw"))}</td><td class="n">{e(gauss_text(_float(r.get("division"))) or r.get("division"))}</td></tr>""")
+        if bars > 1:
+            lim = magnet_limit(form, r.get("purpose"))
+            cells = "".join(
+                "<td>-</td>" if k >= bars else
+                f'<td class="n{" ng" if k < len(g) and g[k] is not None and g[k] < lim else ""}">{e(gauss_text(g[k]) if k < len(g) else "")}</td>'
+                for k in range(maxb))
+            name = r.get("process") or ""
+            name += "" if re.search(r"\d+本", name) else f"（{bars}本）"  # 工程名に「(8本)」と書いてあればそのまま
+            multi.append(f'<td>{e(r.get("no"))}</td><td class="l">{e(r.get("plant"))}</td><td class="l">{e(name)}</td>{cells}')
+    spares = (cal.get("extra") or {}).get("spares") or [{"label": s, "g": []} for s in form["spares_default"]]
+    nsp = form["spare_values"]
+    spare_cells = [f'<td class="l">{e(s.get("label"))}</td>' + "".join(
+        f'<td class="n">{e(gauss_text(s["g"][k]) if k < len(s.get("g") or []) else "")}</td>' for k in range(nsp)) for s in spares]
+    n = max(len(multi), len(spare_cells))
+    empty_multi = "<td></td>" * (3 + maxb)
+    lower = "".join(f"<tr>{multi[i] if i < len(multi) else empty_multi}<td class='gap'></td>"
+                    f"{spare_cells[i] if i < len(spare_cells) else '<td></td>' * (1 + nsp)}</tr>" for i in range(n))
+    notes = "".join(f"<tr><td class='nl'>{e(a)}</td><td>{e(b)}</td></tr>" for a, b in form["notes"])
+    printed = dt.datetime.now().strftime("%Y/%m/%d %H:%M")
+    return f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{e(form["title"])}{" " + e(d) if d else ""}</title><style>{PRINT_CSS}
+table.main tbody tr {{ height: 7mm; }}
+table.main td.small {{ font-size: 7.5pt; }}
+table.main td.ng {{ font-weight: bold; text-decoration: underline; }}
+table.main td.gap {{ border-top: 0; border-bottom: 0; width: 6mm; }}
+table.lower {{ margin-top: 3mm; }}
+.crit {{ display: flex; gap: 4mm; margin: 2mm 0 2mm; font-size: 10pt; }}
+.crit b {{ font-weight: normal; border: 1px solid #000; padding: 0 2mm; align-self: flex-start; }}
+table.notes {{ font-size: 8.5pt; margin-top: 2mm; border-collapse: collapse; }}
+table.notes td {{ padding: 0 1.5mm 0 0; vertical-align: top; }}
+table.notes td.nl {{ white-space: nowrap; }}
+</style></head><body>
+<div class="bar"><button onclick="window.print()">印刷する</button><button onclick="window.close()">閉じる</button></div>
+<div class="sheet">
+  <div class="top"><div class="code">{e(form["code"])}</div><h1>{e(form["title"])}</h1><div class="stamps">{stamps}</div></div>
+  <div class="head">
+    <div>検査年月日：<span class="u">{date}</span></div>
+    <div>{e(form["reference_label"])}：<span class="u">{e(cal.get("reference"))}</span></div>
+  </div>
+  <div class="crit"><b>基準値</b><div>{"<br>".join(e(c) for c in form["criteria"])}</div></div>
+  <table class="main"><thead>
+    <tr><th colspan="3">設置場所</th><th colspan="2">使用方法</th><th style="width:26mm">ガウス数<br>（実測/本毎）</th><th rowspan="2" style="width:20mm">判定</th>
+      <th rowspan="2" style="width:36mm">改善処置</th><th rowspan="2" style="width:36mm">メーカー名</th><th rowspan="2" style="width:20mm">購入年月</th><th rowspan="2" style="width:20mm">購入時の<br>ガウス数</th></tr>
+    <tr><th style="width:8mm">No</th><th style="width:32mm">プラント</th><th>工程名</th><th style="width:18mm">手持/取付</th><th style="width:18mm">単/複（本）</th><th>1</th></tr>
+  </thead><tbody>{"".join(upper)}</tbody></table>
+  <table class="main lower"><thead>
+    <tr><th style="width:8mm"></th><th style="width:30mm">プラント</th><th>工程名</th>{"".join(f'<th style="width:13mm">{k}</th>' for k in range(1, maxb + 1))}
+      <th class="gap"></th><th style="width:20mm">予備マグネット</th>{'<th style="width:13mm"></th>' * nsp}</tr>
+  </thead><tbody>{lower}</tbody></table>
+  <table class="notes">{notes}</table>
+  <div class="foot"><span class="memo">{f"メモ：{e(cal.get('note'))}" if cal.get("note") else ""}</span><span>{"" if blank else "設備保全アプリで記録　"}印刷 {printed}</span></div>
+</div></body></html>"""
+
+
+def _float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.parse_args()
@@ -939,6 +1353,9 @@ def main():
     for name, added in seed_scale_presets(conn).items():
         n = conn.execute("SELECT COUNT(*) FROM calib_presets WHERE form=?", (name,)).fetchone()[0]
         print(f"{name}: 分銅の初期値 追加 {added} 台（登録済み {n} 台）")
+    for name, added in seed_magnets(conn).items():
+        n = conn.execute("SELECT COUNT(*) FROM instruments WHERE kind=?", (FORMS[name]["kind"],)).fetchone()[0]
+        print(f"{name}: 追加 {added} か所（登録済み {n} か所）")
 
 
 if __name__ == "__main__":
