@@ -52,6 +52,28 @@ EQUIPMENT_MAP = {
     "A-00623": 38,   # サイレントカッター1号機 → サイレントカッター①
     "A-00974": 51,   # サンr2号
     "A-01310": 158,  # チラー冷却水装置
+    "A-01125": 89, "A-01126": 90,  # コンプレッサー 1 号機 → エアーコンプレッサー内・2 号機 → 外
+}
+# 「製造機器・設備」のように複数の設備をまとめたロケーションは、作業名に含まれる語で設備を決める
+# （値が数値なら台帳の id、文字列なら NEW_BY_TITLE で追加する設備名）
+TITLE_MAP = {
+    "L-00093": [
+        ("Aシャトルコンベア", 77), ("Bシャトルコンベア", 170),
+        ("メガホーマー", 65),  # メガフォーマ2列包餡
+        ("A二次成型機", 66), ("B二次成型機", 67),
+        ("B745成型機", 61),
+        ("配合機上", "新工場配合機上 換気扇"),
+        ("洗浄室上", "新工場洗浄室上 換気扇"),
+        ("大サイレント上", "新工場大サイレント上 換気扇"),
+        ("マゼラー室エアコン", "マゼラー室エアコン"),
+    ],
+}
+# TITLE_MAP から追加する設備のエリアと分類
+NEW_BY_TITLE = {
+    "新工場配合機上 換気扇": ("原動機", "空調・換気"),
+    "新工場洗浄室上 換気扇": ("原動機", "空調・換気"),
+    "新工場大サイレント上 換気扇": ("原動機", "空調・換気"),
+    "マゼラー室エアコン": ("原動機", "空調・換気"),
 }
 # 台帳にないので新しく追加する設備（MENTENA の番号 → 正式名）
 NEW_EQUIPMENT = {
@@ -94,24 +116,35 @@ def ensure_columns(conn):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
 
 
-def equipment_for(conn, loc, created):
-    code = loc.split(" - ")[0].strip()
-    if code in EQUIPMENT_MAP:
-        return EQUIPMENT_MAP[code]
-    if code not in NEW_EQUIPMENT:
-        raise SystemExit(f"設備の対応が決まっていません: {loc}")
-    name = NEW_EQUIPMENT[code]
+def add_equipment(conn, name, area, category, code, loc, created):
     row = conn.execute("SELECT id FROM equipment WHERE name = ? AND source_file = 'Mentena'", (name,)).fetchone()
     if row:
         return row["id"]
-    process = loc.split(" - ")[1].split("/")[-1].strip() if " - " in loc else ""
-    area = AREA_BY_PROCESS.get(process, "前処理")
     cur = conn.execute(
         "INSERT INTO equipment(name, area, status, category, source_file, note) VALUES (?,?,?,?,?,?)",
-        (name, area, "稼働", guess_category(name), "Mentena", f"MENTENA {code} から追加"))
+        (name, area, "稼働", category or guess_category(name), "Mentena", f"MENTENA {code} から追加"))
     log_equipment(conn, cur.lastrowid, "追加", by=BY, note=f"MENTENA {loc}")
     created.append(name)
     return cur.lastrowid
+
+
+def equipment_for(conn, loc, title, created):
+    code = loc.split(" - ")[0].strip()
+    if code in EQUIPMENT_MAP:
+        return EQUIPMENT_MAP[code]
+    if code in TITLE_MAP:
+        target = next((t for key, t in TITLE_MAP[code] if key in title), None)
+        if target is None:
+            raise SystemExit(f"作業名から設備を決められません: {loc} / {title}（TITLE_MAP に追加してください）")
+        if isinstance(target, int):
+            return target
+        area, category = NEW_BY_TITLE[target]
+        return add_equipment(conn, target, area, category, code, f"{loc} / {title}", created)
+    if code not in NEW_EQUIPMENT:
+        raise SystemExit(f"設備の対応が決まっていません: {loc}")
+    process = loc.split(" - ")[1].split("/")[-1].strip() if " - " in loc else ""
+    area = AREA_BY_PROCESS.get(process, "前処理")
+    return add_equipment(conn, NEW_EQUIPMENT[code], area, None, code, loc, created)
 
 
 def main():
@@ -140,7 +173,7 @@ def main():
 
     for no, occ in sorted(plans.items()):
         latest = max(occ, key=lambda r: (r[C_UPDATED] or dt.datetime.min, r[C_UID]))
-        eq_id = equipment_for(conn, latest[C_LOC], created)
+        eq_id = equipment_for(conn, latest[C_LOC], latest[C_TITLE], created)
         done = [r for r in occ if r[C_STATUS] == "完了" and to_date(r[C_DONE])]
         last_done = max((to_date(r[C_DONE]) for r in done), default=None)
         end = to_date(latest[C_REPEAT_END])
