@@ -11,6 +11,7 @@ import json
 import os
 
 import re
+import socket
 from urllib.parse import quote, unquote
 
 from flask import Flask, Response, abort, g, has_request_context, jsonify, request, send_from_directory
@@ -354,6 +355,28 @@ def load_rules(conn, equipment_id=None, include_inactive=False):
     return result
 
 
+# ---------------------------------------------------------------- 共有リンク
+def lan_ip():
+    """ほかの端末から届くこの PC の IPv4 アドレス（UDP の connect はパケットを送らない）"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            return s.getsockname()[0]
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "127.0.0.1"
+
+
+def share_base():
+    """共有リンクの先頭部分。MAINT_SHARE_URL があればそれを使う（例: http://maint-pc:5055）"""
+    if os.environ.get("MAINT_SHARE_URL"):
+        return os.environ["MAINT_SHARE_URL"].rstrip("/")
+    port = request.host.rpartition(":")[2] if ":" in request.host else ""
+    return f"http://{lan_ip()}" + (f":{port}" if port.isdigit() else "")
+
+
 # ---------------------------------------------------------------- 静的ファイル
 @app.route("/")
 def index():
@@ -382,6 +405,7 @@ def meta():
             """SELECT location FROM (SELECT location FROM parts UNION ALL SELECT location FROM part_catalog)
                WHERE location IS NOT NULL GROUP BY location ORDER BY COUNT(*) DESC, location""")],
         today=today().isoformat(),
+        share_base=share_base(),
     )
 
 
@@ -2296,7 +2320,7 @@ def losses_meta():
             f"SELECT {col} FROM losses WHERE COALESCE({col}, '') != '' GROUP BY {col} ORDER BY COUNT(*) DESC, {col} LIMIT 80")]
     return jsonify(
         loss_types=loss_mod.LOSS_TYPES, loss_guide=loss_mod.LOSS_GUIDE, causes=loss_mod.CAUSES, recurrences=loss_mod.RECURRENCES, yes_no=loss_mod.YES_NO,
-        plant=loss_mod.PLANT, hourly_rate=loss_mod.get_rate(conn), autosave=loss_mod.export_status(),
+        plant=loss_mod.PLANT, hourly_rate=loss_mod.get_rate(conn), autosave=loss_mod.export_status(), line_people=loss_mod.LINE_PEOPLE,
         months=[r[0] for r in conn.execute(
             "SELECT DISTINCT substr(occurred_date, 1, 7) FROM losses WHERE occurred_date GLOB '[0-9][0-9][0-9][0-9]-*' ORDER BY 1 DESC")],
         lines=used("line"), processes=used("process"), product_classes=used("product_class"),

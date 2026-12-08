@@ -97,6 +97,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .icon-btn { background: none; border: 0; font-size: 20px; cursor: pointer; padding: 4px 8px; border-radius: var(--radius); }
 .icon-btn:hover { background: var(--surface-2); }
 #menu-btn { display: none; }
+#share-btn { white-space: nowrap; }
 #view { padding: 20px; max-width: 1500px; }
 
 /* ------------------------------------------------ 共通部品 */

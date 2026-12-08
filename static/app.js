@@ -38,6 +38,28 @@ function toast(msg, ms = 2600) {
   toast._t = setTimeout(() => (t.hidden = true), ms);
 }
 
+/* 共有リンク: この PC で localhost として開いていても、ほかの端末から開ける LAN の URL にする */
+function shareUrl(hash = location.hash) {
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  const base = local && state.meta?.share_base ? state.meta.share_base : location.origin;
+  return base + "/" + (hash || "");
+}
+async function copyLink(hash, label = "リンク") {
+  const url = shareUrl(hash);
+  let ok = false;
+  try { await navigator.clipboard.writeText(url); ok = true; } catch { /* http（LAN）では使えないので下で代わりにコピー */ }
+  if (!ok) {
+    const ta = Object.assign(document.createElement("textarea"), { value: url });
+    ta.style.cssText = "position:fixed;opacity:0";
+    (modal.open ? modal : document.body).appendChild(ta);
+    ta.select();
+    try { ok = document.execCommand("copy"); } catch { /* noop */ }
+    ta.remove();
+  }
+  if (ok) toast(`${label}をコピーしました: ${url}`, 4000);
+  else window.prompt("このリンクをコピーしてください", url);
+}
+
 function statusBadge(s) {
   return `<span class="status" style="background:var(--st-${h(s || "完了")})">${h(s || "完了")}</span>`;
 }
@@ -805,7 +827,8 @@ async function openLossForm(id, preset = {}) {
 
       <h3 class="form-sec full">ロス時間 <span class="hint" style="font-weight:400">時間単価 ${fmtNum(x.hourly_rate || lossMeta.hourly_rate)}円/h</span></h3>
       <div class="form-grid three full">
-        ${num("stop_min", "ライン停止時間（分）")}${num("stop_people", "ライン配置人数（人）")}${calc("lf-stop-h", "ライン停止ロス時間（h）", hrs(x.stop_hours))}
+        ${num("stop_min", "ライン停止時間（分）")}<div class="field"><span>ライン配置人数（人）</span><input type="number" min="0" step="any" name="stop_people" value="${h(x.stop_people ?? "")}" inputmode="decimal">
+          <div class="lf-cands" id="lf-people"></div></div>${calc("lf-stop-h", "ライン停止ロス時間（h）", hrs(x.stop_hours))}
         ${num("inspect_min", "検品時間（分）")}${num("inspect_people", "検品配置人数（人）")}${calc("lf-insp-h", "検品ロス時間（h）", hrs(x.inspect_hours))}
       </div>
       ${calc("lf-amount", "ロス金額", yen(x.loss_amount) || "—")}
@@ -823,7 +846,7 @@ async function openLossForm(id, preset = {}) {
     ${dl("ls-class", lossMeta.product_classes)}${dl("ls-line", lossMeta.lines)}${dl("ls-process", lossMeta.processes)}${dl("ls-people", lossMeta.people)}
     <datalist id="ls-product">${lossMeta.products.map(p => `<option value="${h(p.name)}">${h(p.code || "")}</option>`).join("")}</datalist>
     <p class="err" id="form-err" hidden></p>`, `
-    ${id ? `<button type="button" class="btn danger left" id="lf-del">削除</button>` : ""}
+    ${id ? `<button type="button" class="btn danger" id="lf-del">削除</button><button type="button" class="btn left" id="lf-link">リンクをコピー</button>` : ""}
     <button type="button" class="btn" data-close>キャンセル</button><button type="submit" class="btn primary">保存</button>`);
   modal.classList.add("wide");
   const form = $("#modal-form");
@@ -840,6 +863,31 @@ async function openLossForm(id, preset = {}) {
     $("#lf-waste").textContent = val("waste_qty") != null && val("waste_unit_cost") != null ? yen(Math.round(val("waste_qty") * val("waste_unit_cost"))) || "¥0" : "—";
   };
   ["stop_min", "stop_people", "inspect_min", "inspect_people"].forEach(n => form[n].addEventListener("input", recalc));
+  /* ライン別 配置人数（losses.LINE_PEOPLE）: ラインに合う人数を候補に出し、1 つに決まれば空欄（または自動で入れた値）に入れる */
+  const lpBox = $("#lf-people"), sp = form.stop_people;
+  const linePeople = () => {
+    const lp = lossMeta.line_people || [], keys = new Set(lp.map(([ln]) => ln));
+    // 「Aライン」「A、B、Cライン」「ADライン」→ A / A・B・C / A・D（英字だけの塊で、全部がラインの記号のもの）
+    const found = new Set(norm(form.line.value).toUpperCase().split(/[^A-Z]+/).filter(w => w && [...w].every(ch => keys.has(ch))).flatMap(w => [...w]));
+    const hit = lp.filter(([ln]) => found.has(ln));
+    return { hit, opts: hit.flatMap(([ln, ps]) => ps.map(([k, n]) => ({ label: `${ln}${k ? " " + k : ""}`, n }))) };
+  };
+  const syncPeople = (auto = true) => {
+    const { hit, opts } = linePeople();
+    const all = (lossMeta.line_people || []).map(([ln, ps]) => `${ln} ${ps.map(([k, n]) => `${k}${n}人`).join("・")}`).join("　");
+    lpBox.innerHTML = opts.length
+      ? `<span class="hint">参考:</span>${opts.map(o => `<button type="button" class="chip" data-people="${o.n}">${h(o.label)} <b>${o.n}人</b></button>`).join("")}`
+      : `<span class="hint">参考（ライン別 配置人数）: ${h(all)}</span>`;
+    $$("[data-people]", lpBox).forEach(b => b.addEventListener("click", () => { sp.value = b.dataset.people; sp.dataset.auto = ""; recalc(); }));
+    const uniq = [...new Set(opts.map(o => o.n))];
+    if (!auto) return;
+    if (hit.length === 1 && uniq.length === 1 && (sp.value === "" || sp.dataset.auto === "1")) { sp.value = uniq[0]; sp.dataset.auto = "1"; recalc(); }
+    else if (sp.dataset.auto === "1" && uniq.length !== 1) { sp.value = ""; sp.dataset.auto = ""; recalc(); }  // 自動で入れた値はラインを変えたら消す
+  };
+  sp.addEventListener("input", () => { sp.dataset.auto = ""; });
+  form.line.addEventListener("input", () => syncPeople());
+  form.line.addEventListener("change", () => syncPeople());
+  syncPeople(!id);  // 既存のロスを開いたときは人数を書き換えない（候補だけ出す）
   ["waste_qty", "waste_unit_cost"].forEach(n => form[n].addEventListener("input", recalcWaste));
   /* 作業記録を作るかのチェック: 設備を選んでいるときだけ。設備由来なら最初からチェック */
   const mk = form.make_record;
@@ -876,6 +924,7 @@ async function openLossForm(id, preset = {}) {
       router();
     } catch (ex) { err.textContent = ex.message; err.hidden = false; }
   };
+  $("#lf-link")?.addEventListener("click", () => copyLink(`#/losses/${id}`, "このロスのリンク"));
   $("#lf-del")?.addEventListener("click", async () => {
     if (!confirm(`このロスを削除しますか？${x.record_id ? "\n（一緒に作った作業記録は設備の履歴として残ります）" : ""}`)) return;
     try { await api(`/losses/${id}`, { method: "DELETE" }); closeModal(); toast("削除しました"); checkAutosaveLater(); router(); }
@@ -4544,6 +4593,7 @@ async function init() {
   $("#menu-btn").addEventListener("click", () => { document.body.classList.add("nav-open"); $("#scrim").hidden = false; });
   $("#scrim").addEventListener("click", () => { document.body.classList.remove("nav-open"); $("#scrim").hidden = true; });
   $("#fab").addEventListener("click", () => openRecordForm(null));
+  $("#share-btn").addEventListener("click", () => copyLink(location.hash, "この画面のリンク"));
   state.meta = await api("/meta");
   try { state.area = localStorage.getItem("maint-area") || ""; } catch { /* noop */ }
   if (state.area && !state.meta.areas.includes(state.area)) state.area = "";
