@@ -741,7 +741,6 @@ dialog#modal.wide { width: min(1240px, calc(100vw - 24px)); }
 .cal-mag .mag-g i { font-style: normal; }
 .cal-mag input.low { color: var(--lv-over); font-weight: 700; border-color: var(--lv-over); }
 .cal-mag td input[name=action] { width: 150px; }
-.cal-spares input[name=label] { width: 110px; }
 
 /* ロス調査 */
 .news-kind.k-loss { background: #9a4d00; }

@@ -3159,10 +3159,6 @@ function calMagnetBody(f, c) {
     lines.push({ inst: { id: r.instrument_id, no: r.no, plant: r.plant, bars: (r.data?.g || []).length || 1, limit: r.data?.limit || f.limits["取付"] }, d: r.data || {} });
   const areas = [...new Set(f.instruments.map(i => i.area).filter(Boolean))];
   const num = (k, v) => `<input name="g${k}" type="text" inputmode="numeric" autocomplete="off" class="mini" value="${v ?? ""}" title="${k}本目">`;
-  const spares = (c.id ? c.extra?.spares || [] : (f.last_spares || []).map(label => ({ label, g: [] })));
-  const spareRow = (s = {}) => `<tr><td><input name="label" value="${h(s.label || "")}" placeholder="例：短3本"></td>
-    ${Array.from({ length: f.spare_values }, (_, k) => `<td><input name="s${k}" type="text" inputmode="numeric" autocomplete="off" class="mini" value="${s.g?.[k] ?? ""}"></td>`).join("")}
-    <td><button type="button" class="btn small" data-del-spare title="この行を消す">✕</button></td></tr>`;
   return {
     help: `<summary>基準値と判定のしかた</summary>
       <p>基準値：${f.criteria.map(h).join("　")}</p>
@@ -3182,17 +3178,6 @@ function calMagnetBody(f, c) {
         <td><input name="action" value="${h(d.action || "")}" placeholder="例：1本交換予定"></td>
       </tr>`).join("")}</tbody></table>
       <p class="hint">検査しなかった場所は空欄のままにすると残りません。${!c.id && f.instruments.some(i => i.last) ? `グレーの数字は前回（${h(fmtDate(f.instruments.find(i => i.last).last.date))} など）の値です。` : ""}</p>`,
-    after: `<h3 class="cal-all-h" style="margin-top:14px">予備マグネット</h3>
-      <div class="table-wrap"><table class="cal-table cal-spares" style="min-width:0"><thead><tr><th>予備マグネット</th>${Array.from({ length: f.spare_values }, (_, k) => `<th>${k + 1}</th>`).join("")}<th></th></tr></thead>
-        <tbody>${spares.map(spareRow).join("")}</tbody></table></div>
-      <p><button type="button" class="btn small" id="cal-add-spare">＋ 予備を追加</button> <span class="hint">名前も数字もない行は残りません（判定はしません）。</span></p>`,
-    bind() {
-      const tb = $(".cal-spares tbody");
-      $("#cal-add-spare").addEventListener("click", () => tb.insertAdjacentHTML("beforeend", spareRow()));
-      tb.addEventListener("click", e => { if (e.target.closest("[data-del-spare]")) e.target.closest("tr").remove(); });
-    },
-    extra: () => ({ spares: $$(".cal-spares tbody tr").map(tr => ({ label: $("[name=label]", tr).value,
-      g: Array.from({ length: f.spare_values }, (_, k) => calNum($(`[name=s${k}]`, tr).value)) })) }),
     read: tr => {
       const ln = lines[+tr.dataset.n];
       return { instrument_id: ln.inst.id, result_manual: $("[name=result_manual]", tr).value, action: $("[name=action]", tr).value,
@@ -3292,7 +3277,7 @@ async function openCalibration(id, form = calibState.form) {
       <a class="btn" href="/print/calibrations/${id}" target="_blank" rel="noopener" title="保存した内容を印刷します">印刷</a>` : ""}
     <button type="button" class="btn" data-close>キャンセル</button><button type="submit" class="btn primary">保存</button>`);
   modal.classList.add("wide");
-  const rowsEl = () => $$(".cal-table:not(.cal-spares) tbody tr");
+  const rowsEl = () => $$(".cal-table tbody tr");
   const refresh = () => {
     const results = rowsEl().map(tr => { const r = body.update(tr); tr.classList.toggle("ng", r === "否"); return r; });
     if ($("#cal-overall")) { const o = calOverall(f, results); $("#cal-overall").innerHTML = o ? calResult(o) : '<span class="muted">未判定（5回とも入れると判定します）</span>'; }

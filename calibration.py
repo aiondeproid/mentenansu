@@ -193,8 +193,6 @@ FORMS["マグネットバー"] = {
     "reference_label": "使用計測器", "reference_default": "テスラメーター",
     "note_label": "メモ",
     "approvals": [["approved_manager", "工場長"], ["approved_qc", "確認"]],  # 検査員は検査者の欄
-    "spares_default": ["短3本", "長1本", "短新"],  # 予備マグネット（前回の記録があればその名前を使う）
-    "spare_values": 3,
     "magnet_seed": {"file": "マグネットバー磁力強度記録.xls", "sheet": "テンプレート", "first_row": 6, "last_row": 20},
 }
 # 画面の並び（温度計の様式を先に）
@@ -1110,7 +1108,6 @@ table.main td.no {{ font-weight: bold; }}
 # ---------------------------------------------------------------- マグネットトラップ 磁力確認記録（type: magnet）
 # 行 = 測定機器「マグネットバー」（No・プラント・工程名・使用方法・本数・メーカー・購入年月・購入時のガウス数は台帳から）。
 # 1 本ごとのガウス数（最高値）を入れ、全部が基準値（手持 3000G / 取付 5000G）以上なら合、1 本でも下回れば否。
-# 予備マグネットは機器にせず、記録の extra.spares（[{label, g: [..]}]）に残す（判定なし）。
 def bar_count(text):
     """「単」→ 1、「複（8本）」「8」→ 8。読めなければ 1。"""
     from db import norm
@@ -1163,20 +1160,6 @@ def build_magnet_rows(form, raw_rows, insts):
             continue
         out.append(compute_magnet(form, {"instrument_id": iid, "sort_order": n,
                                          "data": {"g": g, "result_manual": manual, "action": action}}, inst))
-    return out
-
-
-def build_magnet_spares(form, raw):
-    """予備マグネット [{label, g}] を整える（名前も数字もない行は捨てる）。"""
-    from db import norm
-    out = []
-    for n, s in enumerate(raw or [], 1):
-        label = norm(str(s.get("label") or "")).strip() or None
-        g = [to_num(v, f"{k}本目のガウス数", f"予備マグネット {label or n}") for k, v in enumerate((s.get("g") or [])[:form["spare_values"]], 1)]
-        while g and g[-1] is None:
-            g.pop()
-        if label or g:
-            out.append({"label": label, "g": g})
     return out
 
 
@@ -1258,7 +1241,7 @@ def seed_magnets(conn):
 
 def render_print_magnet(form, cal, rows):
     """マグネットトラップ 磁力確認記録（A4 横、紙と同じ並び）。上の表 = 全か所（単は本数 1 のガウス数もここ）、
-    下の表 = 複数本の場所の本ごとのガウス数 ＋ 予備マグネット。"""
+    下の表 = 複数本の場所の本ごとのガウス数。"""
     e = lambda v: html.escape("" if v is None else str(v))
     blank = not cal.get("id")
     d = cal.get("inspected_on")
@@ -1286,24 +1269,17 @@ def render_print_magnet(form, cal, rows):
             name = r.get("process") or ""
             name += "" if re.search(r"\d+本", name) else f"（{bars}本）"  # 工程名に「(8本)」と書いてあればそのまま
             multi.append(f'<td>{e(r.get("no"))}</td><td class="l">{e(r.get("plant"))}</td><td class="l">{e(name)}</td>{cells}')
-    spares = (cal.get("extra") or {}).get("spares") or [{"label": s, "g": []} for s in form["spares_default"]]
-    nsp = form["spare_values"]
-    spare_cells = [f'<td class="l">{e(s.get("label"))}</td>' + "".join(
-        f'<td class="n">{e(gauss_text(s["g"][k]) if k < len(s.get("g") or []) else "")}</td>' for k in range(nsp)) for s in spares]
-    n = max(len(multi), len(spare_cells))
-    empty_multi = "<td></td>" * (3 + maxb)
-    lower = "".join(f"<tr>{multi[i] if i < len(multi) else empty_multi}<td class='gap'></td>"
-                    f"{spare_cells[i] if i < len(spare_cells) else '<td></td>' * (1 + nsp)}</tr>" for i in range(n))
+    lower = "".join(f"<tr>{m}</tr>" for m in multi)
     notes = "".join(f"<tr><td class='nl'>{e(a)}</td><td>{e(b)}</td></tr>" for a, b in form["notes"])
     printed = dt.datetime.now().strftime("%Y/%m/%d %H:%M")
     return f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{e(form["title"])}{" " + e(d) if d else ""}</title><style>{PRINT_CSS}
-table.main tbody tr {{ height: 7mm; }}
+table.main tbody tr {{ height: 6mm; }}
 table.main td.small {{ font-size: 7.5pt; }}
 table.main td.ng {{ font-weight: bold; text-decoration: underline; }}
-table.main td.gap {{ border-top: 0; border-bottom: 0; width: 6mm; }}
-table.lower {{ margin-top: 3mm; }}
+table.lower {{ margin-top: 2mm; width: auto; min-width: 60%; }}
+@media print {{ .sheet {{ zoom: var(--fit, 1); }} }}
 .crit {{ display: flex; gap: 4mm; margin: 2mm 0 2mm; font-size: 10pt; }}
 .crit b {{ font-weight: normal; border: 1px solid #000; padding: 0 2mm; align-self: flex-start; }}
 table.notes {{ font-size: 8.5pt; margin-top: 2mm; border-collapse: collapse; }}
@@ -1324,12 +1300,24 @@ table.notes td.nl {{ white-space: nowrap; }}
     <tr><th style="width:8mm">No</th><th style="width:32mm">プラント</th><th>工程名</th><th style="width:18mm">手持/取付</th><th style="width:18mm">単/複（本）</th><th>1</th></tr>
   </thead><tbody>{"".join(upper)}</tbody></table>
   <table class="main lower"><thead>
-    <tr><th style="width:8mm"></th><th style="width:30mm">プラント</th><th>工程名</th>{"".join(f'<th style="width:13mm">{k}</th>' for k in range(1, maxb + 1))}
-      <th class="gap"></th><th style="width:20mm">予備マグネット</th>{'<th style="width:13mm"></th>' * nsp}</tr>
+    <tr><th style="width:8mm"></th><th style="width:30mm">プラント</th><th>工程名</th>{"".join(f'<th style="width:13mm">{k}</th>' for k in range(1, maxb + 1))}</tr>
   </thead><tbody>{lower}</tbody></table>
   <table class="notes">{notes}</table>
   <div class="foot"><span class="memo">{f"メモ：{e(cal.get('note'))}" if cal.get("note") else ""}</span><span>{"" if blank else "設備保全アプリで記録　"}印刷 {printed}</span></div>
-</div></body></html>"""
+</div>
+<script>
+// A4 横 1 枚（余白を除いた高さ 196mm）に入らないときは、印刷のときだけ縮小する
+(() => {{
+  const fit = () => {{
+    const s = document.querySelector(".sheet"), mm = 96 / 25.4;
+    const pad = parseFloat(getComputedStyle(s).paddingTop) + parseFloat(getComputedStyle(s).paddingBottom);
+    const h = (s.offsetHeight - pad) / mm;
+    s.style.setProperty("--fit", h > 194 ? (194 / h).toFixed(3) : 1);
+  }};
+  addEventListener("load", fit);
+  addEventListener("beforeprint", fit);
+}})();
+</script></body></html>"""
 
 
 def _float(v):

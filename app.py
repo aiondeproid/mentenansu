@@ -1782,9 +1782,6 @@ def calibrations_meta():
                 last.setdefault(r["instrument_id"], {"date": r["inspected_on"], "g": _json(r["data"]).get("g", [])})
             for i in insts:
                 i["last"] = last.get(i["id"])
-            prev = conn.execute("SELECT extra FROM calibrations WHERE form=? ORDER BY inspected_on DESC, id DESC LIMIT 1", (name,)).fetchone()
-            spares = _json(prev["extra"]).get("spares") if prev else None
-            f = {**f, "last_spares": [s.get("label") for s in spares] if spares else f["spares_default"]}
         elif f.get("kind"):
             insts = rows(conn.execute(
                 "SELECT id, no, plant, type, division, area, status FROM instruments WHERE kind=? AND status NOT IN ('廃棄','欠番') "
@@ -1926,12 +1923,10 @@ def calib_values(conn, d):
         insts = {r["id"]: dict(r) for r in conn.execute("SELECT id, no, purpose, capacity FROM instruments WHERE kind=?", (form["kind"],))}
         try:
             out_rows = calib_mod.build_magnet_rows(form, d.get("rows"), insts)
-            spares = calib_mod.build_magnet_spares(form, (d.get("extra") or {}).get("spares"))
         except ValueError as e:
             abort(400, str(e))
         if not out_rows:
             abort(400, "ガウス数を 1 か所以上入れてください")
-        v["extra"] = json.dumps({**_json(v["extra"]), **({"spares": spares} if spares else {})}, ensure_ascii=False) if spares else v["extra"]
     elif form.get("type") == "scale":
         insts = {r["id"]: dict(r) for r in conn.execute("SELECT id, no, capacity, division FROM instruments WHERE kind=?", (form["kind"],))}
         try:
