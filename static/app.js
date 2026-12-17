@@ -547,7 +547,7 @@ async function drawLossList(el) {
       </tr></thead><tbody>${hit.map(x => `
         <tr data-loss="${x.id}">
           <td class="num" data-label="№">${no.get(x.id)}</td>
-          <td class="nowrap" data-label="製造日">${fmtDate(x.occurred_date).slice(5) || h(x.occurred_date || "")}${x.occurred_time ? ` <span class="time">${h(x.occurred_time.replace(/^0/, ""))}</span>` : ""}</td>
+          <td class="nowrap" data-label="製造日">${fmtDate(x.occurred_date).slice(5) || h(x.occurred_date || "")}${x.occurred_time ? ` <span class="time">${h(x.occurred_time.replace(/^0/, ""))}${x.end_time ? `〜${h(x.end_time.replace(/^0/, ""))}` : ""}</span>` : ""}</td>
           <td data-label="ロス">${lossTypeBadge(x.loss_type)}<div class="muted small">${h(x.cause_type || "")}${x.recurrence === "再発" ? ' ・<strong class="recur">再発</strong>' : x.recurrence ? `・${h(x.recurrence)}` : ""}</div></td>
           <td data-label="ライン・工程">${h(x.line || "")}<div class="muted small">${h(x.process || "")}</div></td>
           <td data-label="対象設備">${lossEqCell(x)}</td>
@@ -777,6 +777,22 @@ async function openLossAutosave() {
   });
 }
 
+/* ロス入力の一時保存（localStorage）。キーは新規 = new、編集 = ロスの id。古すぎるものは捨てる */
+const LOSS_DRAFT_PREFIX = "maint-loss-draft:";
+const LOSS_DRAFT_DAYS = 14;
+function readLossDraft(key) {
+  try {
+    const d = JSON.parse(localStorage.getItem(key) || "null");
+    if (d && d.data && Date.now() - new Date(d.at) < LOSS_DRAFT_DAYS * 864e5) return d;
+    localStorage.removeItem(key);
+  } catch { /* 読めない一時保存は無視する */ }
+  return null;
+}
+const fmtDraftAt = iso => {
+  const d = new Date(iso), p = n => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
 /* ロスの登録・編集。preset.record_id があれば、その作業記録から開いた（保存するとつなぐ） */
 async function openLossForm(id, preset = {}) {
   await Promise.all([loadEquipment(), loadLossMeta()]);
@@ -801,7 +817,9 @@ async function openLossForm(id, preset = {}) {
     <div class="form-grid">
       <h3 class="form-sec full">発生</h3>
       ${date("occurred_date", '製造日<em class="req">*</em>')}
-      <label class="field"><span>発生時刻</span><input type="time" name="occurred_time" value="${h(x.occurred_time || "")}"></label>
+      <div class="field"><span>発生時刻〜終了時刻 <em class="hint" style="font-weight:400">両方入れると停止時間を計算します</em></span>
+        <div class="time-row"><input type="time" name="occurred_time" value="${h(x.occurred_time || "")}" aria-label="発生時刻">〜<input type="time" name="end_time" value="${h(x.end_time || "")}" aria-label="終了時刻"></div>
+        <span class="hint" id="lf-span"></span></div>
       ${sel("loss_type", "ロス分類", lossMeta.loss_types, true)}${sel("cause_type", "ロス原因", lossMeta.causes, true)}
       ${sel("recurrence", "初発・再発", lossMeta.recurrences)}${txt("plant", "工場")}
 
@@ -845,6 +863,7 @@ async function openLossForm(id, preset = {}) {
     </div>
     ${dl("ls-class", lossMeta.product_classes)}${dl("ls-line", lossMeta.lines)}${dl("ls-process", lossMeta.processes)}${dl("ls-people", lossMeta.people)}
     <datalist id="ls-product">${lossMeta.products.map(p => `<option value="${h(p.name)}">${h(p.code || "")}</option>`).join("")}</datalist>
+    <p class="hint" id="lf-draft-st"></p>
     <p class="err" id="form-err" hidden></p>`, `
     ${id ? `<button type="button" class="btn danger" id="lf-del">削除</button><button type="button" class="btn left" id="lf-link">リンクをコピー</button>` : ""}
     <button type="button" class="btn" data-close>キャンセル</button><button type="submit" class="btn primary">保存</button>`);
@@ -863,6 +882,20 @@ async function openLossForm(id, preset = {}) {
     $("#lf-waste").textContent = val("waste_qty") != null && val("waste_unit_cost") != null ? yen(Math.round(val("waste_qty") * val("waste_unit_cost"))) || "¥0" : "—";
   };
   ["stop_min", "stop_people", "inspect_min", "inspect_people"].forEach(n => form[n].addEventListener("input", recalc));
+  /* 発生時刻〜終了時刻 → ライン停止時間（分）。終了が発生より前なら日をまたいだとみなす */
+  const toMin = t => (/^\d\d:\d\d/.test(t) ? +t.slice(0, 2) * 60 + +t.slice(3, 5) : null);
+  const syncSpan = (fill = true) => {
+    const s = toMin(form.occurred_time.value), e = toMin(form.end_time.value);
+    const m = s == null || e == null ? null : (e - s + 1440) % 1440;
+    $("#lf-span").textContent = m == null ? ""
+      : `停止 ${m}分${m >= 60 ? `（${Math.floor(m / 60)}時間${m % 60 ? `${m % 60}分` : ""}）` : ""}${e < s ? "・日をまたぐ" : ""}`;
+    if (fill && m != null) {
+      form.stop_min.value = m;
+      recalc();
+    }
+  };
+  ["occurred_time", "end_time"].forEach(n => form[n].addEventListener("change", () => syncSpan()));
+  syncSpan(false);
   /* ライン別 配置人数（losses.LINE_PEOPLE）: ラインに合う人数を候補に出し、1 つに決まれば空欄（または自動で入れた値）に入れる */
   const lpBox = $("#lf-people"), sp = form.stop_people;
   const linePeople = () => {
@@ -906,6 +939,52 @@ async function openLossForm(id, preset = {}) {
   form.product_name.addEventListener("change", () => { if (!form.product_code.value && byName.get(form.product_name.value)) form.product_code.value = byName.get(form.product_name.value); });
   form.waste_name.addEventListener("change", () => { if (!form.waste_code.value && byName.get(form.waste_name.value)) form.waste_code.value = byName.get(form.waste_name.value); });
   $("#lf-open-rec")?.addEventListener("click", () => openRecordForm(x.record_id));
+  /* 入力途中の一時保存（このパソコンのブラウザに保存。保存・削除したら消す。閉じてもまた開けば戻せる） */
+  const draftKey = LOSS_DRAFT_PREFIX + (id ? id : linkRec ? `new-rec${preset.record_id}` : "new");
+  const draftSt = $("#lf-draft-st");
+  const formValues = () => {
+    const d = Object.fromEntries(new FormData(form));
+    if (mk) d.make_record = mk.checked;
+    return d;
+  };
+  let draftTimer = null;
+  const saveDraft = () => {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => {
+      const at = new Date();
+      try {
+        localStorage.setItem(draftKey, JSON.stringify({ at: at.toISOString(), data: formValues() }));
+        draftSt.textContent = `入力途中の内容をこのパソコンに一時保存しました（${at.toTimeString().slice(0, 5)}）`;
+      } catch { draftSt.textContent = "一時保存できませんでした（ブラウザの設定を確認してください）"; }
+    }, 400);
+  };
+  const dropDraft = () => { clearTimeout(draftTimer); try { localStorage.removeItem(draftKey); } catch { /* noop */ } };
+  const draft = readLossDraft(draftKey);
+  if (draft) {
+    const box = document.createElement("div");
+    box.className = "draft-bar";
+    box.innerHTML = `<span>前回の入力途中の内容があります（${h(fmtDraftAt(draft.at))} に一時保存）</span>
+      <button type="button" class="btn small primary" data-draft="restore">戻す</button><button type="button" class="btn small" data-draft="drop">破棄</button>`;
+    $("#modal-body").prepend(box);
+    box.addEventListener("click", ev => {
+      const act = ev.target.closest("[data-draft]")?.dataset.draft;
+      if (!act) return;
+      if (act === "restore") {
+        for (const [k, v] of Object.entries(draft.data)) {
+          if (k === "make_record") { if (mk) { mk.checked = !!v; mk.dataset.touched = "1"; } continue; }
+          if (form[k] && form[k].type !== "checkbox") form[k].value = v;
+        }
+        syncSpan(false); recalc(); recalcWaste(); syncMk(); syncPeople(false);
+        draftSt.textContent = "一時保存した内容を戻しました";
+      } else {
+        dropDraft();
+        draftSt.textContent = "";
+      }
+      box.remove();
+    });
+  }
+  form.addEventListener("input", saveDraft);
+  form.addEventListener("change", saveDraft);
   form.onsubmit = async e => {
     e.preventDefault();
     const data = Object.fromEntries(new FormData(form));
@@ -917,6 +996,7 @@ async function openLossForm(id, preset = {}) {
     try {
       if (id) await api(`/losses/${id}`, { method: "PUT", body: data });
       else await api("/losses", { method: "POST", body: data });
+      dropDraft();
       if (data.occurred_date && location.hash.startsWith("#/losses")) lossState.month = data.occurred_date.slice(0, 7);
       closeModal();
       toast(data.make_record ? "保存しました（作業記録も作りました）" : "保存しました");
@@ -927,7 +1007,7 @@ async function openLossForm(id, preset = {}) {
   $("#lf-link")?.addEventListener("click", () => copyLink(`#/losses/${id}`, "このロスのリンク"));
   $("#lf-del")?.addEventListener("click", async () => {
     if (!confirm(`このロスを削除しますか？${x.record_id ? "\n（一緒に作った作業記録は設備の履歴として残ります）" : ""}`)) return;
-    try { await api(`/losses/${id}`, { method: "DELETE" }); closeModal(); toast("削除しました"); checkAutosaveLater(); router(); }
+    try { await api(`/losses/${id}`, { method: "DELETE" }); dropDraft(); closeModal(); toast("削除しました"); checkAutosaveLater(); router(); }
     catch (ex) { toast(ex.message); }
   });
 }
@@ -2484,16 +2564,31 @@ async function renderEquipmentDetail(id) {
         <td class="nowrap" data-label="状態">${ringiBadge(g.status)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">なし</p>`}
 
     <div class="section-title"><h2 id="rec-count">作業履歴（${recs.length}件）</h2><button class="btn primary" id="add-rec">作業を記録</button></div>
-    ${recs.length ? `<div class="search" style="margin-bottom:8px"><span>🔍</span><input id="rec-q" type="search" placeholder="作業内容・原因・結果・対策・作業者・日付で絞り込み"></div>` : ""}
+    ${recs.length ? `<form class="toolbar rec-tools" id="rec-search">
+      <div class="search"><span>🔍</span><input id="rec-q" type="search" placeholder="作業内容・原因・結果・対策・作業者・日付で絞り込み" aria-label="作業履歴を検索"></div>
+      <button type="submit" class="btn primary">検索</button>
+    </form>
+    <div class="rec-kinds" id="rec-kinds" role="group" aria-label="区分で絞り込み"></div>` : ""}
     <div class="card"><ul class="timeline" id="rec-list"></ul></div>`;
 
   /* 作業履歴の絞り込み（スペース区切りで AND 検索） */
   const recText = r => norm([r.done_date, r.date_raw, r.kind, r.status, r.content, r.reason, r.result,
     r.countermeasure, r.author, r.part_serial, r.rule_title, r.file_names].filter(Boolean).join(" ")).toLowerCase();
+  /* 区分（定期・不定期など）のボタン。件数つき。「すべて」= 空 */
+  const NO_KIND = "区分なし";
+  const kindOf = r => r.kind || NO_KIND;
+  const kindList = [...new Set(["定期", "不定期", ...recs.map(kindOf)])].filter(k => recs.some(r => kindOf(r) === k));
+  let recKind = "";
+  const drawKinds = () => {
+    const box = $("#rec-kinds");
+    if (!box) return;
+    box.innerHTML = [["", "すべて", recs.length], ...kindList.map(k => [k, k, recs.filter(r => kindOf(r) === k).length])]
+      .map(([k, label, n]) => `<button type="button" class="chip${k === recKind ? " on" : ""}" data-rec-kind="${h(k)}" aria-pressed="${k === recKind}">${h(label)} <b>${n}</b></button>`).join("");
+  };
   const drawRecs = () => {
     const words = norm($("#rec-q")?.value).toLowerCase().split(/\s+/).filter(Boolean);
-    const hit = words.length ? recs.filter(r => { const t = recText(r); return words.every(w => t.includes(w)); }) : recs;
-    $("#rec-count").textContent = words.length ? `作業履歴（${hit.length} / ${recs.length}件）` : `作業履歴（${recs.length}件）`;
+    const hit = recs.filter(r => (!recKind || kindOf(r) === recKind) && (!words.length || (t => words.every(w => t.includes(w)))(recText(r))));
+    $("#rec-count").textContent = words.length || recKind ? `作業履歴（${hit.length} / ${recs.length}件）` : `作業履歴（${recs.length}件）`;
     $("#rec-list").innerHTML = hit.map(r => timelineItem({ ...r, equipment_name: "" })).join("")
       || `<li class="muted">${recs.length ? "該当する履歴なし" : "履歴なし"}</li>`;
     bindRowClicks($("#rec-list"));
@@ -2518,8 +2613,17 @@ async function renderEquipmentDetail(id) {
     } catch (ex) { toast(ex.message); }
   });
   bindRowClicks();
+  drawKinds();
   drawRecs();  // 履歴のクリックは drawRecs 側で付ける（上の bindRowClicks と二重にしない）
-  $("#rec-q")?.addEventListener("input", drawRecs);
+  $("#rec-q")?.addEventListener("input", drawRecs);  // 打つたびにも絞り込む（検索ボタン・Enter でも同じ）
+  $("#rec-search")?.addEventListener("submit", e => { e.preventDefault(); drawRecs(); });
+  $("#rec-kinds")?.addEventListener("click", e => {
+    const b = e.target.closest("[data-rec-kind]");
+    if (!b) return;
+    recKind = b.dataset.recKind;
+    drawKinds();
+    drawRecs();
+  });
 }
 
 /* src を渡すとその設備をコピーした内容で「追加」の画面を開く（1台ごとに違う設備No・資産No・製造番号などは空にする） */
@@ -3908,6 +4012,7 @@ async function renderPlaReview() {
         <button class="btn small" id="pm-next" aria-label="次の月">›</button>
       </div>
       <span style="flex:1"></span>
+      <button class="btn" id="pla-scan">紙のチェック表（PDF）を取り込む</button>
       <a class="btn" href="/api/pla/export.xlsx?process=${encodeURIComponent(plaState.process)}&month=${plaState.month}" download>この月の点検記録をExcel出力</a>
     </div>
     ${d.ng.length ? `<div class="card pla-ng-card"><h3>この月の異常 <span class="sub">${d.ng.length}件</span></h3>
@@ -3925,11 +4030,179 @@ async function renderPlaReview() {
   $("#pm-prev").addEventListener("click", () => move(-1));
   $("#pm-next").addEventListener("click", () => move(1));
   $$(".pla-cell").forEach(td => td.addEventListener("click", () => openPlaDay(td.dataset.d, td.dataset.t)));
+  $("#pla-scan").addEventListener("click", openPlaScan);
   $$(".pla-fix").forEach(b => b.addEventListener("click", () => {
     const r = d.ng.find(x => x.id == b.dataset.i);
     openRecordForm(null, { kind: "不定期", status: "未着手", content: `プラ点検で異常：${r.sheet_title}`, reason: `${fmtDate(r.check_date)} ${r.timing}　${r.sheet_title}／${[r.location, r.item_text.replace(/\n/g, " ")].filter(Boolean).join(" ")}：${r.note || ""}（点検者 ${r.checked_by || ""}）` });
   }));
   bindPlaHeader();
+}
+
+/* ---------------------------------------------------------------- 紙のチェック表（PDF）の取り込み
+   PDF を Gemini に読ませて下書きを作り、マス目で見て直してから保存する。 */
+const PLA_MARK = { ok: "○", ng: "×", na: "－", "?": "？" };
+
+/* 文字をクリップボードへ（http の LAN では navigator.clipboard が使えないので代わりの方法も試す） */
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* 下で代わりにコピー */ }
+  const ta = Object.assign(document.createElement("textarea"), { value: text });
+  ta.style.cssText = "position:fixed;opacity:0";
+  (modal.open ? modal : document.body).appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { /* noop */ }
+  ta.remove();
+  return ok;
+}
+
+function openPlaScan() {
+  const api_ = plaState.meta.scan_api;
+  openModal(`紙のチェック表を取り込む（${plaState.process}）`, `
+    <p style="margin-top:0">スキャンした「プラスチック部品チェック表」の PDF を Gemini に読ませて、点検の記録にします。
+      読み取った結果は保存する前にマス目で確認・修正できます。</p>
+    <label class="field"><span>点検した年月<em class="hint">（紙の日付に年月がないときの手がかり）</em></span>
+      <input type="month" name="month" value="${h(plaState.month)}"></label>
+    <ol class="scan-steps">
+      <li><button type="button" class="btn" id="scan-copy">プロンプトをコピー</button>
+        <span class="muted">工程「${h(plaState.process)}」のチェック表の一覧と、答えの形の指示が入っています</span></li>
+      <li><a class="btn" href="https://gemini.google.com/app" target="_blank" rel="noopener">Gemini を開く</a>
+        <span class="muted">PDF を添付して、コピーした文章を貼り付けて送ります</span></li>
+      <li>Gemini の答え（<code>{</code> から始まる JSON）を全部コピーして、ここに貼り付けます
+        <textarea name="pasted" rows="6" placeholder='{"pages": [ ... ]}'></textarea></li>
+    </ol>
+    <p class="muted" style="font-size:13px">ページが多いと答えが途中で切れることがあります。5 ページくらいずつに分けると確実です。
+      会社の記録を送るので、会社で使ってよいアカウントの Gemini を使ってください。</p>
+    ${api_ ? `<details class="scan-api"><summary>API キーで自動で読み取る</summary>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
+        <input type="file" name="file" accept="application/pdf,.pdf">
+        <button type="button" class="btn" id="scan-go">PDF を読み取る</button>
+      </div><p class="muted" style="font-size:13px">1 ページに数十秒かかります。</p></details>` : ""}
+    <p class="err" id="form-err" hidden></p>`, `
+    <button type="button" class="btn" data-close>キャンセル</button>
+    <button type="submit" class="btn primary" id="scan-paste">貼り付けた答えを取り込む</button>`);
+  const form = $("#modal-form");
+  const err = msg => { $("#form-err").textContent = msg; $("#form-err").hidden = !msg; };
+  const month = () => form.elements.month.value || plaState.month;
+  const busy = async (b, label, fn) => {
+    const old = b.textContent;
+    b.disabled = true; b.textContent = label; err("");
+    try {
+      const draft = await fn();
+      if (!draft.pages.length) return err(["読み取れたチェック表がありませんでした。", ...draft.warnings].join(" "));
+      openPlaScanDraft(draft);
+    } catch (ex) { err(ex.message); }
+    finally { if (b.isConnected) { b.disabled = false; b.textContent = old; } }
+  };
+  $("#scan-copy").addEventListener("click", async () => {
+    try {
+      const r = await api(`/pla/scan/prompt?process=${encodeURIComponent(plaState.process)}&month=${month()}`);
+      if (await copyText(r.prompt)) toast("プロンプトをコピーしました。Gemini に PDF と一緒に貼り付けてください", 4000);
+      else window.prompt("この文章をコピーしてください", r.prompt);
+    } catch (ex) { err(ex.message); }
+  });
+  form.onsubmit = e => {
+    e.preventDefault();
+    const text = form.elements.pasted.value.trim();
+    if (!text) return err("Gemini の答えを貼り付けてください");
+    busy($("#scan-paste"), "取り込み中…", () => api("/pla/scan/paste", { method: "POST", body: { process: plaState.process, text } }));
+  };
+  $("#scan-go")?.addEventListener("click", () => {
+    const file = form.elements.file.files[0];
+    if (!file) return err("PDF を選んでください");
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("process", plaState.process);
+    fd.append("month", month());
+    busy($("#scan-go"), "読み取り中…", () => api("/pla/scan", { method: "POST", body: fd }));
+  });
+}
+
+function openPlaScanDraft(draft) {
+  const pages = draft.pages;
+  let overwrite = false;
+  const cellsOf = (pi, ci) => pages[pi].columns[ci].cells;
+  const draw = () => {
+    const body = $("#modal-body");
+    const top = body ? body.scrollTop : 0;
+    const unsure = pages.reduce((n, p) => n + p.columns.reduce((m, c) => m + Object.values(c.cells).filter(x => x.result === "?").length, 0), 0);
+    const clash = pages.reduce((n, p) => n + p.columns.reduce((m, c) => m + Object.values(c.cells).filter(x => x.existing && (x.existing.result !== x.result || (x.existing.note || "") !== (x.note || ""))).length, 0), 0);
+    openModal(`読み取り結果の確認（${draft.file_name || "PDF"}）`, `
+      <p style="margin-top:0">紙と見比べて、違うマスは選び直してください。<b>保存するまで記録には入りません。</b></p>
+      ${draft.warnings.length ? `<ul class="scan-warn">${draft.warnings.map(w => `<li>${h(w)}</li>`).join("")}</ul>` : ""}
+      <p class="scan-legend"><span class="scan-sw unsure"></span>読めなかったマス（${unsure}）
+        <span class="scan-sw clash"></span>記録済みと違うマス（${clash}）</p>
+      ${pages.map((p, pi) => `<section class="scan-page">
+        <h3>${h(p.title)} <span class="sub">${p.page}ページ目${p.title_on_paper && p.title_on_paper !== p.title ? `・紙の題名「${h(p.title_on_paper)}」` : ""}</span></h3>
+        ${p.comment ? `<p class="muted" style="font-size:13px">読み取りのメモ: ${h(p.comment)}</p>` : ""}
+        <div class="table-wrap"><table class="list plain scan-grid"><thead>
+          <tr><th rowspan="3">点検箇所・項目</th>${p.columns.map((c, ci) => `<th><input type="date" data-col="${pi}:${ci}" data-k="date" value="${h(c.date || "")}" class="${c.date ? "" : "missing"}"></th>`).join("")}</tr>
+          <tr>${p.columns.map((c, ci) => `<th><select data-col="${pi}:${ci}" data-k="timing">${plaState.meta.timings.map(t => `<option ${t === c.timing ? "selected" : ""}>${t}</option>`).join("")}</select></th>`).join("")}</tr>
+          <tr>${p.columns.map((c, ci) => `<th><input data-col="${pi}:${ci}" data-k="checked_by" value="${h(c.checked_by)}" placeholder="点検者"></th>`).join("")}</tr>
+        </thead><tbody>
+          ${p.points.map(pt => `<tr><td class="scan-pt">${pt.location ? `<span class="muted">${h(pt.location)}</span><br>` : ""}${h(pt.item_text.replace(/\n/g, " "))}</td>
+            ${p.columns.map((c, ci) => {
+              const x = c.cells[pt.id] || {};
+              const ex = x.existing;
+              const diff = ex && (ex.result !== x.result || (ex.note || "") !== (x.note || ""));
+              return `<td class="scan-cell ${x.result === "?" ? "unsure" : ""} ${diff ? "clash" : ""} ${x.result === "ng" ? "ng" : ""}"
+                ${ex ? `title="記録済み: ${h(PLA_MARK[ex.result] || "")}${ex.note ? " " + h(ex.note) : ""}（${h(ex.checked_by || "")}）"` : ""}>
+                <select data-cell="${pi}:${ci}:${pt.id}"><option value=""></option>${["ok", "ng", "na"].map(k => `<option value="${k}" ${x.result === k ? "selected" : ""}>${PLA_MARK[k]}</option>`).join("")}${x.result === "?" ? `<option value="?" selected>？</option>` : ""}</select>
+                ${x.result === "ng" ? `<input data-note="${pi}:${ci}:${pt.id}" value="${h(x.note || "")}" placeholder="異常の内容">` : ""}</td>`;
+            }).join("")}</tr>`).join("")}
+        </tbody></table></div></section>`).join("")}
+      <p class="err" id="form-err" hidden></p>`, `
+      <label class="left muted" style="font-size:13px"><input type="checkbox" id="scan-over" ${overwrite ? "checked" : ""}> 記録済みのマスも上書きする</label>
+      <button type="button" class="btn" data-close>やめる</button>
+      <button type="submit" class="btn primary">この内容で保存</button>`);
+    modal.classList.add("wide");
+    $("#modal-body").scrollTop = top;
+    $("#scan-over").addEventListener("change", e => (overwrite = e.target.checked));
+    $$("#modal-body [data-col]").forEach(el => el.addEventListener("change", () => {
+      const [pi, ci] = el.dataset.col.split(":").map(Number);
+      pages[pi].columns[ci][el.dataset.k] = el.value.trim() || (el.dataset.k === "date" ? null : "");
+      if (el.dataset.k === "date") el.classList.toggle("missing", !el.value);
+    }));
+    $$("#modal-body [data-cell]").forEach(el => el.addEventListener("change", () => {
+      const [pi, ci, id] = el.dataset.cell.split(":").map(Number);
+      const cells = cellsOf(pi, ci);
+      if (el.value) cells[id] = { ...cells[id], result: el.value };
+      else if (cells[id]?.existing) cells[id] = { existing: cells[id].existing, result: "" };
+      else delete cells[id];
+      draw();
+    }));
+    $$("#modal-body [data-note]").forEach(el => el.addEventListener("input", () => {
+      const [pi, ci, id] = el.dataset.note.split(":").map(Number);
+      cellsOf(pi, ci)[id].note = el.value;
+    }));
+    $("#modal-form").onsubmit = e => { e.preventDefault(); save(); };
+  };
+  const save = async () => {
+    const err = msg => { $("#form-err").textContent = msg; $("#form-err").hidden = false; };
+    const byKey = new Map();
+    for (const p of pages) {
+      for (const c of p.columns) {
+        const filled = Object.entries(c.cells).filter(([, x]) => x.result);
+        if (!filled.length) continue;
+        if (!c.date) return err(`「${p.title}」に日付が入っていない列があります`);
+        const bad = filled.find(([, x]) => x.result === "?");
+        if (bad) return err(`「${p.title}」${fmtDate(c.date)} ${c.timing} に読めなかったマス（？）があります。○・×・－ を選ぶか空にしてください`);
+        const noNote = filled.find(([, x]) => x.result === "ng" && !(x.note || "").trim());
+        if (noNote) return err(`「${p.title}」${fmtDate(c.date)} ${c.timing} の × に異常の内容を書いてください`);
+        const k = `${c.date}|${c.timing}|${c.checked_by}`;
+        if (!byKey.has(k)) byKey.set(k, { date: c.date, timing: c.timing, checked_by: c.checked_by, results: [] });
+        byKey.get(k).results.push(...filled.map(([id, x]) => ({ point_id: +id, result: x.result, note: x.note || "" })));
+      }
+    }
+    if (!byKey.size) return err("保存するマスがありません");
+    try {
+      const r = await api("/pla/scan/save", { method: "POST", body: {
+        process: plaState.process, file_name: draft.file_name, overwrite, checked_by: currentUser(), entries: [...byKey.values()] } });
+      closeModal();
+      toast(r.skipped ? `${r.saved} 箇所を保存しました（記録済みの ${r.skipped} 箇所はそのままです）` : `${r.saved} 箇所を保存しました`, 5000);
+      router();
+    } catch (ex) { err(ex.message); }
+  };
+  draw();
 }
 
 async function openPlaDay(date, timing) {

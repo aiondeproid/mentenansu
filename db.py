@@ -371,6 +371,7 @@ CREATE TABLE IF NOT EXISTS losses (
     plant TEXT,                -- 工場
     occurred_date TEXT,        -- 製造日（YYYY-MM-DD）
     occurred_time TEXT,        -- 発生時刻（HH:MM）
+    end_time TEXT,             -- 終了時刻（HH:MM。シートにはない列。停止時間の計算用）
     loss_type TEXT,            -- ロス分類（ライン停止 / 検品・手直し / 配合ミス / 廃棄ロス）
     cause_type TEXT,           -- ロス原因（設備由来 / 原材料由来 / 作業者由来 / 方法・手順由来 / その他）
     recurrence TEXT,           -- 初発 / 再発
@@ -619,6 +620,8 @@ def init_db(conn):
     for col in ("start_time", "end_time"):
         if col not in cols:
             conn.execute(f"ALTER TABLE records ADD COLUMN {col} TEXT")
+    if "end_time" not in {r["name"] for r in conn.execute("PRAGMA table_info(losses)")}:
+        conn.execute("ALTER TABLE losses ADD COLUMN end_time TEXT")  # ロスの終了時刻（停止時間の自動計算用）
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(equipment)")}
     for col in ("source_file", "nickname", "category", "subgroup", "renewed"):  # subgroup = 小分類（種類の中の枠）、renewed = 更新年月日
         if col not in cols:

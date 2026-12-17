@@ -26,6 +26,7 @@ import losses as loss_mod
 import ringi as ringi_mod
 import pla
 import pla_sheets
+import pla_scan
 import parts_catalog
 
 app = Flask(__name__, static_folder="static", static_url_path="")
@@ -210,6 +211,7 @@ ACTIVITY = {  # API の関数名: (分類, 操作, 何に対してかを返す�
     "catalog_delete": ("部品", "部品一覧から削除", lambda c, a, d: _act_catalog(c, a["item_id"], d)),
     "parts_import": ("部品", "Excel取込", lambda c, a, d: {"only_applied": True, "ref_type": "catalog"}),
     "pla_results_save": ("プラ点検", "点検を記入", lambda c, a, d: _act_pla_results(c, d) | {"by": d.get("checked_by")}),
+    "pla_scan_save": ("プラ点検", "紙のチェック表を取り込み", lambda c, a, d: _act_pla(d.get("process"), d.get("process")) | {"by": d.get("checked_by")}),
     "pla_review_save": ("プラ点検", "確認", lambda c, a, d: _act_pla_review(c, d) | {"by": d.get("reviewer")}),
     "pla_item_create": ("プラ点検", "プラリストに登録", lambda c, a, d: _act_pla(d.get("process"), d.get("equipment"), d.get("item"))),
     "pla_item_update": ("プラ点検", "プラリストを変更", lambda c, a, d: (lambda i: _act_pla(i.get("process"), i.get("equipment"), i.get("item")))(
@@ -1221,7 +1223,7 @@ def pla_process():
 @app.get("/api/pla/meta")
 def pla_meta():
     return jsonify(processes=list(pla.PROCESS_AREA), process_area=pla.PROCESS_AREA, timings=pla_sheets.TIMINGS,
-                   hazards=pla.HAZARDS, methods=[n for _, n in pla.METHOD_PATTERNS])
+                   hazards=pla.HAZARDS, methods=[n for _, n in pla.METHOD_PATTERNS], scan_api=pla_scan.api_available())
 
 
 @app.get("/pla-photos/<path:name>")
@@ -1498,6 +1500,108 @@ def pla_results_save():
             (r["point_id"], date, timing, result, blank_to_none(r.get("note")) if result == "ng" else None, who, now))
     conn.commit()
     return jsonify(ok=True)
+
+
+def pla_scan_draft(conn, process, sheets, raw):
+    """読み取り結果を、記録済みの結果と見比べられる下書きにする。"""
+    dates = sorted({c.get("date") for p in raw.get("pages", []) for c in p.get("columns", []) if c.get("date")})
+    existing = {}
+    if dates:
+        q = ",".join("?" * len(dates))
+        for r in conn.execute(
+                f"""SELECT c.* FROM pla_checks c JOIN pla_points p ON p.id = c.point_id JOIN pla_sheets s ON s.id = p.sheet_id
+                    WHERE s.process = ? AND c.check_date IN ({q})""", [process] + dates):
+            existing[(r["point_id"], r["check_date"], r["timing"])] = dict(r)
+    return pla_scan.to_draft(raw, sheets, existing)
+
+
+@app.get("/api/pla/scan/prompt")
+def pla_scan_prompt():
+    """ブラウザの Gemini に貼る文章。"""
+    process = pla_process()
+    sheets = pla_sheet_rows(db(), process)
+    if not sheets:
+        abort(400, "この工程にはチェック表がありません")
+    month = request.args.get("month") or today().strftime("%Y-%m")
+    return jsonify(prompt=pla_scan.chat_prompt(process, sheets, month))
+
+
+@app.post("/api/pla/scan/paste")
+def pla_scan_paste():
+    """ブラウザの Gemini の答え（JSON）を貼り付けて下書きにする（保存はしない）。"""
+    d = body()
+    process = d.get("process")
+    if process not in pla.PROCESS_AREA:
+        abort(400, "工程が不正です")
+    try:
+        raw = pla_scan.parse_pasted(d.get("text"))
+    except pla_scan.ScanError as e:
+        abort(e.status, str(e))
+    conn = db()
+    return jsonify(pla_scan_draft(conn, process, pla_sheet_rows(conn, process), raw) | {"file_name": "Gemini の答え"})
+
+
+@app.post("/api/pla/scan")
+def pla_scan_read():
+    """紙のチェック表の PDF を読み取って下書きを返す（保存はしない）。"""
+    f = request.files.get("file")
+    process = request.form.get("process")
+    if process not in pla.PROCESS_AREA:
+        abort(400, "工程が不正です")
+    if not f or not (f.mimetype == "application/pdf" or (f.filename or "").lower().endswith(".pdf")):
+        abort(400, "PDF を選んでください")
+    data = f.read()
+    if not data.startswith(b"%PDF"):
+        abort(400, "PDF を選んでください")
+    if len(data) > 30 * 1024 * 1024:
+        abort(400, "PDF が大きすぎます（30MB まで）。分けてアップロードしてください")
+    month = request.form.get("month") or today().strftime("%Y-%m")
+    conn = db()
+    sheets = pla_sheet_rows(conn, process)
+    if not sheets:
+        abort(400, "この工程にはチェック表がありません")
+    try:
+        raw = pla_scan.read_pdf(data, process, sheets, month)
+    except pla_scan.ScanError as e:
+        app.logger.warning("PDF の読み取りに失敗しました: %s", e)
+        abort(e.status, str(e))
+    return jsonify(pla_scan_draft(conn, process, sheets, raw) | {"file_name": f.filename})
+
+
+@app.post("/api/pla/scan/save")
+def pla_scan_save():
+    """画面で直した読み取り結果を保存する。entries = [{date, timing, checked_by, results: [{point_id, result, note}]}]"""
+    d = body()
+    overwrite = bool(d.get("overwrite"))
+    fallback_who = (d.get("checked_by") or "").strip()
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    conn = db()
+    saved = skipped = 0
+    for e in d.get("entries") or []:
+        date, timing = pla_date_timing(e)
+        who = (e.get("checked_by") or "").strip() or fallback_who
+        if not who:
+            abort(400, f"{date} {timing} の点検者を入れてください")
+        for r in e.get("results") or []:
+            result = r.get("result")
+            if result not in ("ok", "ng", "na"):
+                abort(400, "結果が不正です（読めなかったマスは ○・×・－ のどれかを選ぶか、空にしてください）")
+            if result == "ng" and not (r.get("note") or "").strip():
+                abort(400, "異常のときは内容を書いてください")
+            if not overwrite and conn.execute("SELECT 1 FROM pla_checks WHERE point_id=? AND check_date=? AND timing=?",
+                                              (r["point_id"], date, timing)).fetchone():
+                skipped += 1
+                continue
+            conn.execute(
+                """INSERT INTO pla_checks(point_id, check_date, timing, result, note, checked_by, checked_at)
+                   VALUES (?,?,?,?,?,?,?)
+                   ON CONFLICT(point_id, check_date, timing) DO UPDATE SET
+                     result=excluded.result, note=excluded.note, checked_by=excluded.checked_by, checked_at=excluded.checked_at""",
+                (int(r["point_id"]), date, timing, result, blank_to_none(r.get("note")) if result == "ng" else None, who, now))
+            saved += 1
+    conn.commit()
+    note_activity(skip=not saved, detail=f"{d.get('file_name') or 'PDF'} から {saved}箇所" + (f"（記録済みのため {skipped}箇所は残した）" if skipped else ""))
+    return jsonify(ok=True, saved=saved, skipped=skipped)
 
 
 @app.get("/api/pla/summary")
@@ -2372,7 +2476,7 @@ def loss_get(loss_id):
 
 def loss_values(d):
     v = {}
-    for f in loss_mod.FIELDS + ["equipment_id"]:
+    for f in loss_mod.FIELDS + ["equipment_id", "end_time"]:  # end_time はシートにない列（取り込み直しで消さない）
         if f in d:
             val = d[f]
             v[f] = blank_to_none(val.strip() if isinstance(val, str) else val)
@@ -2385,8 +2489,9 @@ def loss_values(d):
         for f in loss_mod.DATE_FIELDS:
             if v.get(f):
                 dt.date.fromisoformat(v[f])
-        if v.get("occurred_time"):
-            v["occurred_time"] = dt.time.fromisoformat(v["occurred_time"]).strftime("%H:%M")
+        for f in ("occurred_time", "end_time"):
+            if v.get(f):
+                v[f] = dt.time.fromisoformat(v[f]).strftime("%H:%M")
     except ValueError as e:
         abort(400, f"入力値が不正です: {e}")
     return v
@@ -2890,6 +2995,8 @@ def ringi_export_blank():
 @app.errorhandler(400)
 @app.errorhandler(404)
 @app.errorhandler(409)
+@app.errorhandler(502)
+@app.errorhandler(503)
 def handle_error(e):
     if request.path.startswith("/api/"):
         return jsonify(error=e.description), e.code
