@@ -20,6 +20,7 @@ from db import CATEGORIES, DB_PATH, EQ_FIELD_LABELS, SUBGROUP_ORDER, connect, in
 from import_xls import norm
 import equipment_xlsx
 import calibration as calib_mod
+import scale_action as sact_mod
 import instruments as inst_mod
 import instruments_xlsx
 import losses as loss_mod
@@ -235,6 +236,8 @@ ACTIVITY = {  # API の関数名: (分類, 操作, 何に対してかを返す�
     "calibration_create": ("測定機器", "校正を記録", lambda c, a, d: _act_calib(c, None, d)),
     "calibration_update": ("測定機器", "校正記録を変更", lambda c, a, d: _act_calib(c, a["cal_id"])),
     "calibration_delete": ("測定機器", "校正記録を削除", lambda c, a, d: _act_calib(c, a["cal_id"])),
+    "scale_action_save": ("測定機器", "不合格時の処置を記録", lambda c, a, d: _act_inst(c, a["inst_id"], d.get("equip_action"))),
+    "scale_action_delete": ("測定機器", "不合格時の処置記録を削除", lambda c, a, d: _act_inst(c, a["inst_id"])),
     "vendor_update": ("取引業者", "変更", lambda c, a, d: {"target": _row(c, "SELECT name FROM vendors WHERE id=?", a["vendor_id"]).get("name"), "ref_type": "vendor"}),
     "notify_recipients_update": ("通知", "通知先を変更", lambda c, a, d: {"ref_type": "notify"}),
 }
@@ -1502,15 +1505,27 @@ def pla_results_save():
     return jsonify(ok=True)
 
 
-def pla_scan_draft(conn, process, sheets, raw):
+def pla_scan_sheets(conn):
+    """取り込みでは工程を問わず、全工程のチェック表から当てる。"""
+    return [s for p in pla.PROCESS_AREA for s in pla_sheet_rows(conn, p)]
+
+
+def pla_scan_names(conn):
+    """手書きの名前を当てる手がかり。名簿の人と、これまでプラ点検をした人。"""
+    names = staff_list(conn)
+    return names + [r[0] for r in conn.execute(
+        "SELECT checked_by FROM pla_checks WHERE checked_by IS NOT NULL GROUP BY checked_by ORDER BY COUNT(*) DESC")
+        if r[0] not in names]
+
+
+def pla_scan_draft(conn, sheets, raw):
     """読み取り結果を、記録済みの結果と見比べられる下書きにする。"""
     dates = sorted({c.get("date") for p in raw.get("pages", []) for c in p.get("columns", []) if c.get("date")})
     existing = {}
     if dates:
         q = ",".join("?" * len(dates))
         for r in conn.execute(
-                f"""SELECT c.* FROM pla_checks c JOIN pla_points p ON p.id = c.point_id JOIN pla_sheets s ON s.id = p.sheet_id
-                    WHERE s.process = ? AND c.check_date IN ({q})""", [process] + dates):
+                f"SELECT * FROM pla_checks WHERE check_date IN ({q})", dates):
             existing[(r["point_id"], r["check_date"], r["timing"])] = dict(r)
     return pla_scan.to_draft(raw, sheets, existing)
 
@@ -1518,36 +1533,29 @@ def pla_scan_draft(conn, process, sheets, raw):
 @app.get("/api/pla/scan/prompt")
 def pla_scan_prompt():
     """ブラウザの Gemini に貼る文章。"""
-    process = pla_process()
-    sheets = pla_sheet_rows(db(), process)
+    conn = db()
+    sheets = pla_scan_sheets(conn)
     if not sheets:
-        abort(400, "この工程にはチェック表がありません")
-    month = request.args.get("month") or today().strftime("%Y-%m")
-    return jsonify(prompt=pla_scan.chat_prompt(process, sheets, month))
+        abort(400, "チェック表が登録されていません")
+    return jsonify(prompt=pla_scan.chat_prompt(sheets, pla_scan_names(conn)))
 
 
 @app.post("/api/pla/scan/paste")
 def pla_scan_paste():
     """ブラウザの Gemini の答え（JSON）を貼り付けて下書きにする（保存はしない）。"""
     d = body()
-    process = d.get("process")
-    if process not in pla.PROCESS_AREA:
-        abort(400, "工程が不正です")
     try:
         raw = pla_scan.parse_pasted(d.get("text"))
     except pla_scan.ScanError as e:
         abort(e.status, str(e))
     conn = db()
-    return jsonify(pla_scan_draft(conn, process, pla_sheet_rows(conn, process), raw) | {"file_name": "Gemini の答え"})
+    return jsonify(pla_scan_draft(conn, pla_scan_sheets(conn), raw) | {"file_name": "Gemini の答え"})
 
 
 @app.post("/api/pla/scan")
 def pla_scan_read():
     """紙のチェック表の PDF を読み取って下書きを返す（保存はしない）。"""
     f = request.files.get("file")
-    process = request.form.get("process")
-    if process not in pla.PROCESS_AREA:
-        abort(400, "工程が不正です")
     if not f or not (f.mimetype == "application/pdf" or (f.filename or "").lower().endswith(".pdf")):
         abort(400, "PDF を選んでください")
     data = f.read()
@@ -1555,17 +1563,29 @@ def pla_scan_read():
         abort(400, "PDF を選んでください")
     if len(data) > 30 * 1024 * 1024:
         abort(400, "PDF が大きすぎます（30MB まで）。分けてアップロードしてください")
-    month = request.form.get("month") or today().strftime("%Y-%m")
     conn = db()
-    sheets = pla_sheet_rows(conn, process)
+    sheets = pla_scan_sheets(conn)
     if not sheets:
-        abort(400, "この工程にはチェック表がありません")
+        abort(400, "チェック表が登録されていません")
     try:
-        raw = pla_scan.read_pdf(data, process, sheets, month)
+        raw = pla_scan.read_pdf(data, sheets, pla_scan_names(conn))
     except pla_scan.ScanError as e:
         app.logger.warning("PDF の読み取りに失敗しました: %s", e)
         abort(e.status, str(e))
-    return jsonify(pla_scan_draft(conn, process, sheets, raw) | {"file_name": f.filename})
+    return jsonify(pla_scan_draft(conn, sheets, raw) | {"file_name": f.filename})
+
+
+@app.post("/api/pla/scan/pages")
+def pla_scan_pages():
+    """確認画面で紙と見比べるためのページ画像。"""
+    f = request.files.get("file")
+    data = f.read() if f else b""
+    if not data.startswith(b"%PDF"):
+        abort(400, "PDF を選んでください")
+    try:
+        return jsonify(images=pla_scan.page_images(data))
+    except pla_scan.ScanError as e:
+        abort(e.status, str(e))
 
 
 @app.post("/api/pla/scan/save")
@@ -1740,7 +1760,8 @@ def instrument_detail(inst_id):
         abort(404, "測定機器が見つかりません")
     out = dict(i)
     out["events"] = rows(conn.execute(
-        "SELECT * FROM instrument_events WHERE instrument_id=? ORDER BY event_date IS NULL, event_date DESC, id DESC", (inst_id,)))
+        """SELECT ev.*, a.calibration_id AS action_cal_id FROM instrument_events ev LEFT JOIN scale_actions a ON a.id = ev.scale_action_id
+           WHERE ev.instrument_id=? ORDER BY ev.event_date IS NULL, ev.event_date DESC, ev.id DESC""", (inst_id,)))
     return jsonify(out)
 
 
@@ -1921,8 +1942,10 @@ def calibrations_list():
     cond, args = ("WHERE c.form = ?", [form]) if form else ("", [])
     return jsonify([calib_out(c) for c in db().execute(
         f"""SELECT c.*, COUNT(r.id) AS row_count,
-                   SUM(r.result = '合') AS ok_count, SUM(r.result = '否') AS ng_count
+                   SUM(r.result = '合') AS ok_count, SUM(r.result = '否') AS ng_count,
+                   SUM(r.result = '否' AND a.done = 1) AS action_done  -- 秤: 処置記録書が済んだ否の台数
             FROM calibrations c LEFT JOIN calibration_rows r ON r.calibration_id = c.id
+            LEFT JOIN scale_actions a ON a.calibration_id = c.id AND a.instrument_id = r.instrument_id
             {cond} GROUP BY c.id ORDER BY c.inspected_on DESC, c.id DESC""", args)])
 
 
@@ -1936,8 +1959,11 @@ def calibration_detail(cal_id):
     out["rows"] = rows(conn.execute(
         """SELECT r.*, i.no, i.plant, i.type, i.kind FROM calibration_rows r LEFT JOIN instruments i ON i.id = r.instrument_id
            WHERE r.calibration_id=? ORDER BY r.sort_order, r.id""", (cal_id,)))
+    actions = {a["instrument_id"]: a for a in rows(conn.execute(
+        "SELECT id, instrument_id, category, done FROM scale_actions WHERE calibration_id=?", (cal_id,)))}
     for r in out["rows"]:
         r["data"] = _json(r.get("data"))
+        r["action"] = actions.get(r["instrument_id"])  # 秤の不合格時の処置記録書（あれば）
     return jsonify(out)
 
 
@@ -2184,11 +2210,101 @@ def calibration_print_blank():
 @app.delete("/api/calibrations/<int:cal_id>")
 def calibration_delete(cal_id):
     conn = db()
+    conn.execute("DELETE FROM instrument_events WHERE scale_action_id IN (SELECT id FROM scale_actions WHERE calibration_id=?)", (cal_id,))
+    conn.execute("DELETE FROM scale_actions WHERE calibration_id=?", (cal_id,))
     conn.execute("DELETE FROM instrument_events WHERE calibration_id=?", (cal_id,))
     conn.execute("DELETE FROM calibration_rows WHERE calibration_id=?", (cal_id,))
     conn.execute("DELETE FROM calibrations WHERE id=?", (cal_id,))
     conn.commit()
     return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- 秤量器の日常点検不合格時の処置記録書（scale_action.py）
+# 校正の「秤」で否になった秤 1 台に 1 枚。校正記録（calibration_id）と秤（instrument_id）で紐づける
+def scale_action_source(conn, cal_id, inst_id):
+    """処置記録書に転記する校正記録・秤の台帳・その行・前回合格日。"""
+    cal = conn.execute("SELECT * FROM calibrations WHERE id=?", (cal_id,)).fetchone()
+    if not cal or calib_mod.FORMS.get(cal["form"], {}).get("type") != "scale":
+        abort(404, "秤の校正記録が見つかりません")
+    inst = conn.execute("SELECT * FROM instruments WHERE id=?", (inst_id,)).fetchone()
+    if not inst:
+        abort(404, "測定機器が見つかりません")
+    row = conn.execute("SELECT * FROM calibration_rows WHERE calibration_id=? AND instrument_id=?", (cal_id, inst_id)).fetchone()
+    row = dict(row) | {"data": _json(row["data"])} if row else None
+    prev = conn.execute(  # 遡及期間の始まり: 同じ秤がこの検査より前に合だった日
+        """SELECT MAX(c.inspected_on) FROM calibrations c JOIN calibration_rows r ON r.calibration_id = c.id
+           WHERE c.form=? AND r.instrument_id=? AND r.result='合' AND c.inspected_on < ?""",
+        (cal["form"], inst_id, cal["inspected_on"])).fetchone()[0]
+    return {"cal": calib_out(cal), "inst": dict(inst), "row": row, "prev_pass": prev}
+
+
+def scale_action_get(conn, cal_id, inst_id):
+    a = conn.execute("SELECT * FROM scale_actions WHERE calibration_id=? AND instrument_id=?", (cal_id, inst_id)).fetchone()
+    if not a:
+        return None
+    return dict(a) | {"data": _json(a["data"])}
+
+
+@app.get("/api/calibrations/<int:cal_id>/actions/<int:inst_id>")
+def scale_action_detail(cal_id, inst_id):
+    conn = db()
+    src = scale_action_source(conn, cal_id, inst_id)
+    return jsonify(src | {"action": scale_action_get(conn, cal_id, inst_id), "auto_category": sact_mod.auto_category(src["row"] or {}),
+                          "choices": {"categories": sact_mod.CATEGORY_LABELS, "equip_actions": sact_mod.EQUIP_ACTIONS,
+                                      "validity": sact_mod.VALIDITY, "rechecks": sact_mod.RECHECKS, "ship": sact_mod.SHIP},
+                          "title": sact_mod.TITLE, "code": sact_mod.CODE})
+
+
+@app.put("/api/calibrations/<int:cal_id>/actions/<int:inst_id>")
+def scale_action_save(cal_id, inst_id):
+    conn = db()
+    src = scale_action_source(conn, cal_id, inst_id)
+    if not src["row"]:
+        abort(400, "この秤は検査記録にありません")
+    d = body()
+    try:
+        data = sact_mod.clean(d)
+    except ValueError as e:
+        abort(400, str(e))
+    category = d.get("category") or sact_mod.auto_category(src["row"])
+    if category and category not in sact_mod.CATEGORIES:
+        abort(400, "検査の評価が正しくありません")
+    done = sact_mod.is_done(data, category)
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    conn.execute(
+        """INSERT INTO scale_actions(calibration_id, instrument_id, category, done, data, created_by, updated_at) VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(calibration_id, instrument_id) DO UPDATE SET category=excluded.category, done=excluded.done,
+             data=excluded.data, updated_at=excluded.updated_at""",
+        (cal_id, inst_id, category, int(done), json.dumps(data, ensure_ascii=False), request_user(), now))
+    action_id = conn.execute("SELECT id FROM scale_actions WHERE calibration_id=? AND instrument_id=?", (cal_id, inst_id)).fetchone()[0]
+    conn.execute("DELETE FROM instrument_events WHERE scale_action_id=?", (action_id,))
+    conn.execute(  # 秤の履歴にも残す（処置記録を直す・消すと一緒に変わる）
+        "INSERT INTO instrument_events(instrument_id, event_date, event, note, author, source, scale_action_id) VALUES (?,?,?,?,?, 'action', ?)",
+        (inst_id, data.get("leader_on") or data.get("checker_on") or src["cal"]["inspected_on"], "処置",
+         sact_mod.event_note(data, category), data.get("manager") or data.get("checker") or request_user(), action_id))
+    conn.commit()
+    note_activity(detail=("処置済み" if done else "処置中") + (f"（{data['equip_action']}）" if data.get("equip_action") else ""))
+    return jsonify(id=action_id, done=done)
+
+
+@app.delete("/api/calibrations/<int:cal_id>/actions/<int:inst_id>")
+def scale_action_delete(cal_id, inst_id):
+    conn = db()
+    a = scale_action_get(conn, cal_id, inst_id)
+    if a:
+        conn.execute("DELETE FROM instrument_events WHERE scale_action_id=?", (a["id"],))
+        conn.execute("DELETE FROM scale_actions WHERE id=?", (a["id"],))
+        conn.commit()
+    return jsonify(ok=True)
+
+
+@app.get("/print/calibrations/<int:cal_id>/actions/<int:inst_id>")
+def scale_action_print(cal_id, inst_id):
+    conn = db()
+    src = scale_action_source(conn, cal_id, inst_id)
+    a = scale_action_get(conn, cal_id, inst_id) or {
+        "data": {"retro_from": src["prev_pass"]}, "category": sact_mod.auto_category(src["row"] or {})}
+    return Response(sact_mod.render_print(src, a), mimetype="text/html")
 
 
 # ---------------------------------------------------------------- 取引業者

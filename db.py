@@ -358,6 +358,18 @@ CREATE TABLE IF NOT EXISTS calibration_rows (   -- 検査記録書の 1 行（1 
     action_no TEXT             -- 不合格時の処置記録の№
 );
 CREATE INDEX IF NOT EXISTS idx_calibration_rows_cal ON calibration_rows(calibration_id);
+CREATE TABLE IF NOT EXISTS scale_actions (   -- 秤量器の日常点検不合格時の処置記録書（scale_action.py）。校正記録の否の行 1 台に 1 枚
+    id INTEGER PRIMARY KEY,
+    calibration_id INTEGER NOT NULL REFERENCES calibrations(id),
+    instrument_id INTEGER NOT NULL REFERENCES instruments(id),
+    category TEXT,             -- 検査の評価（目視のみ / 器差のみ / 目視及び器差）
+    done INTEGER DEFAULT 0,    -- 処置済み（機器の処置 ＋ 要るなら出荷判断）
+    data TEXT,                 -- JSON（処置の中身。項目は scale_action.TEXT_FIELDS / CHOICES）
+    created_by TEXT,
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    updated_at TEXT,
+    UNIQUE (calibration_id, instrument_id)
+);
 CREATE TABLE IF NOT EXISTS calib_presets (   -- 校正の初期値（秤ごとの分銅など）。原紙から取り込み、検査で使った値で上書き
     form TEXT NOT NULL,
     instrument_id INTEGER NOT NULL REFERENCES instruments(id),
@@ -632,6 +644,8 @@ def init_db(conn):
             conn.execute("DROP TABLE pla_results")
     if "calibration_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(instrument_events)")}:
         conn.execute("ALTER TABLE instrument_events ADD COLUMN calibration_id INTEGER")  # 校正記録から作った履歴
+    if "scale_action_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(instrument_events)")}:
+        conn.execute("ALTER TABLE instrument_events ADD COLUMN scale_action_id INTEGER")  # 処置記録書から作った履歴
     # 校正の様式を増やした（タイマー・蒸煮コンベア）: 見出しの項目は extra（JSON）、行の中身は data（JSON）
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(calibrations)")}
     for col in ("extra", "approved_staff", "result"):  # result = 記録全体の判定（合 / 否）

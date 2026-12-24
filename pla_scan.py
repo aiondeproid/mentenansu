@@ -38,10 +38,15 @@ SCHEMA = {
                     "type": "object",
                     "properties": {
                         "date": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "YYYY-MM-DD。読めなければ null"},
+                        "date_text": {"type": "string", "description": "紙に書かれている日付をそのまま（例: 12/9）"},
+                        "date_unsure": {"type": "boolean", "description": "日付の数字に自信がなければ true"},
                         "timing": {"type": "string", "enum": TIMINGS},
-                        "checked_by": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "点検者の欄の名前・印"},
+                        "checked_by": {"anyOf": [{"type": "string"}, {"type": "null"}],
+                                       "description": "その列の「確認者」（または「点検者」）の行の名前。読めなければ null"},
+                        "name_text": {"type": "string", "description": "名前の欄に書かれている字をそのまま"},
+                        "name_unsure": {"type": "boolean", "description": "名前に自信がなければ true"},
                     },
-                    "required": ["date", "timing", "checked_by"], "additionalProperties": False}},
+                    "required": ["date", "date_text", "date_unsure", "timing", "checked_by", "name_text", "name_unsure"], "additionalProperties": False}},
                 "rows": {"type": "array", "items": {
                     "type": "object",
                     "properties": {
@@ -71,11 +76,25 @@ SYSTEM = """あなたは食品工場の「プラスチック部品チェック�
 渡す画像はスキャンした紙のチェック表の 1 ページで、1 枚（1 設備）の表があります。
 表は左に「点検箇所」「項目」の行があり、右に日付ごとの「始業時」「終業時（終了時と書かれていることもある）」の欄が並びます。
 各マスには手書きで ○ や ✓（異常なし）、×（異常あり）、－ や斜線（稼働なし・使っていない）が書かれます。空欄は未点検です。
-表の下の「点検者」「確認者」の行には名前や印が書かれます。
+表の下の「確認者」の行（表によっては「点検者」の行）には、列ごとに点検した人の名前（姓だけのことが多い）や印が書かれます。
+右上の「製造課長」「リーダー」の欄の印は読まなくてかまいません。
 
 やること:
 - 各ページがどのチェック表か、渡す一覧の sheet_id で答える。一覧にない表なら null。
-- 列ごとに日付（YYYY-MM-DD）と始業時/終業時を読む。日付の欄に「12/3」「3日」のように書かれていれば、渡す「対象の年月」を手がかりに年月を補う。
+- 列ごとに日付（YYYY-MM-DD）と始業時/終業時を読む。
+  1 枚の表が月や年をまたぐことがある。日付は列ごとに決め、全部の列を同じ月だと決めつけない。
+  年や月が省かれていたら、同じ紙のほかの場所（題名の近くの年月、ほかの列の日付）から補う。
+  右へ進んで日が小さくなったら（30, 31, 1, 2 など）次の月、12 月の次の 1 月は次の年にする。
+  月日だけで年がどこにもなければ、渡す「今日」を過ぎない一番近い年にする。
+  月がどこにも書かれていなければ、推測せず date を null にする。
+  日付は手書きで、似た数字を取り違えやすい。とくに 9 と 7（9 は上が丸く閉じる、7 は上が横棒で角ばる）、
+  1 と 7、4 と 9、3 と 8、6 と 0。1 字ずつ形を見て読み、date_text に紙の書き方のまま入れる。
+  少しでも迷った日付は date_unsure を true にする（人が画像で確かめます）。
+  日付は左から右へ増えていく。始業時と終業時の 2 列で 1 つの日付を共有することが多い。
+- 列ごとに「確認者」（または「点検者」）の行の名前を読み、checked_by に入れる。始業時と終業時で人が違うこともある。
+  手書きの崩し字が多いので、渡す「名前の候補」と形を見比べる。候補の姓と同じに読めて、その姓の人が候補に 1 人だけならフルネームで入れる。
+  候補にない名前は読めたとおりに入れる（無理に候補に合わせない）。name_text には紙の字をそのまま入れる。
+  少しでも迷ったら name_unsure を true にする。名前がなければ checked_by は null。
 - 紙の表のすべての行を上から順に rows に入れる。row は上から何行目か（1 から）。
   一覧の点検箇所に当たれば point_id に入れ、分からなければ 0 にする（行番号で照合します）。
   各列のマークを ok / ng / na / 空文字 / ? で返す。
@@ -88,12 +107,12 @@ SYSTEM = """あなたは食品工場の「プラスチック部品チェック�
 def sheets_for_prompt(sheets):
     out = []
     for s in sheets:
-        out.append({"sheet_id": s["id"], "title": s["title"], "excel_sheet": s.get("sheet_name") or "",
+        out.append({"sheet_id": s["id"], "process": s.get("process") or "", "title": s["title"], "excel_sheet": s.get("sheet_name") or "",
                     "points": [{"point_id": p["id"], "location": p.get("location") or "", "item": p["item_text"]} for p in s["points"]]})
     return out
 
 
-def chat_prompt(process, sheets, month):
+def chat_prompt(sheets, names=()):
     """ブラウザの Gemini（チャット）に PDF と一緒に貼る文章。答えは SCHEMA の形の JSON で返してもらう。"""
     system = SYSTEM.replace("渡す画像はスキャンした紙のチェック表の 1 ページで、1 枚（1 設備）の表があります。",
                             "添付の PDF はスキャンした紙のチェック表で、1 ページに 1 枚（1 設備）の表があります。")
@@ -106,12 +125,15 @@ def chat_prompt(process, sheets, month):
 - notes の column は columns の番号（0 から）。
 
 答えの形:
-{{"pages": [{{"page": 1, "sheet_id": 12, "title_on_paper": "紙の題名", "columns": [{{"date": "2026-12-01", "timing": "始業時", "checked_by": "山田"}}], "rows": [{{"row": 1, "point_id": 34, "marks": ["ok"]}}], "notes": [{{"row": 1, "point_id": 34, "column": 0, "note": "異常の内容"}}], "comment": ""}}]}}
+{{"pages": [{{"page": 1, "sheet_id": 12, "title_on_paper": "紙の題名", "columns": [{{"date": "2026-12-01", "date_text": "12/1", "date_unsure": false, "timing": "始業時", "checked_by": "山田 太郎", "name_text": "山田", "name_unsure": false}}], "rows": [{{"row": 1, "point_id": 34, "marks": ["ok"]}}], "notes": [{{"row": 1, "point_id": 34, "column": 0, "note": "異常の内容"}}], "comment": ""}}]}}
 
-工程: {process}
-対象の年月: {month}
+今日: {dt.date.today().isoformat()}
+PDF には前工程・後工程・タレ工程のどの表が混ざっていてもかまいません。
 
-この工程のチェック表と点検箇所の一覧:
+名前の候補（点検する人）:
+{json.dumps(list(names), ensure_ascii=False)}
+
+全工程のチェック表と点検箇所の一覧:
 {json.dumps(sheets_for_prompt(sheets), ensure_ascii=False)}
 """
 
@@ -150,6 +172,11 @@ def parse_pasted(text):
             n["column"] = _int(n.get("column"))
         for c in pg["columns"]:
             c["date"] = str(c["date"]).strip().replace("/", "-") if c.get("date") else None
+            c["date_text"] = str(c.get("date_text") or "").strip()
+            c["date_unsure"] = c.get("date_unsure") in (True, "true", "True", 1)
+            c["name_text"] = str(c.get("name_text") or "").strip()
+            c["name_unsure"] = c.get("name_unsure") in (True, "true", "True", 1)
+            c["checked_by"] = str(c["checked_by"]).strip() if c.get("checked_by") else None
             c["timing"] = "終業時" if str(c.get("timing") or "") in ("終業時", "終了時", "終業", "終了") else "始業時"
         for r in pg["rows"]:
             r["marks"] = [MARK_ALIASES.get(m, m) if MARK_ALIASES.get(m, m) in MARKS else "?"
@@ -174,6 +201,23 @@ class ScanError(Exception):
     def __init__(self, message, status=502):
         super().__init__(message)
         self.status = status
+
+
+def page_images(pdf_bytes):
+    """確認画面で紙と見比べるためのページ画像（JPEG の data URL）。"""
+    import pymupdf
+    try:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    except Exception:
+        raise ScanError("PDF を開けませんでした。壊れていないか確認してください", 400)
+    if doc.page_count > MAX_PAGES:
+        raise ScanError(f"ページが多すぎます（{doc.page_count}ページ）。{MAX_PAGES}ページずつに分けてください", 400)
+    out = []
+    for page in doc:
+        zoom = min(3.0, 1600 / page.rect.width)  # 横 1600px（日付の数字が読める大きさ）
+        jpg = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csGRAY).tobytes("jpeg", jpg_quality=70)
+        out.append("data:image/jpeg;base64," + base64.b64encode(jpg).decode())
+    return out
 
 
 def render_pages(pdf_bytes):
@@ -233,7 +277,7 @@ def _read_page(client, types, errors, png, page_no, total, prompt):
     return data | {"page": page_no}
 
 
-def read_pdf(pdf_bytes, process, sheets, month):
+def read_pdf(pdf_bytes, sheets, names=()):
     """PDF を 1 ページずつ画像にして Gemini に読ませ、ページごとの読み取り結果（SCHEMA の形）を返す。"""
     try:  # 使うときだけ読み込む（入っていなくてもアプリ本体は動くように）
         from google import genai
@@ -243,8 +287,10 @@ def read_pdf(pdf_bytes, process, sheets, month):
     if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
         raise ScanError("サーバーに GEMINI_API_KEY が設定されていません", 503)
     pngs = render_pages(pdf_bytes)
-    prompt = (f"工程: {process}\n対象の年月: {month}（今日は {dt.date.today().isoformat()}）\n\n"
-              f"この工程のチェック表と点検箇所の一覧:\n{json.dumps(sheets_for_prompt(sheets), ensure_ascii=False)}")
+    prompt = (f"今日: {dt.date.today().isoformat()}\n"
+              "前工程・後工程・タレ工程のどの表のページでもかまいません。\n\n"
+              f"名前の候補（点検する人）:\n{json.dumps(list(names), ensure_ascii=False)}\n\n"
+              f"全工程のチェック表と点検箇所の一覧:\n{json.dumps(sheets_for_prompt(sheets), ensure_ascii=False)}")
     client = genai.Client()
     try:
         with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
@@ -306,7 +352,14 @@ def to_draft(data, sheets, existing):
             except (TypeError, ValueError):
                 date = None
             cols.append({"date": date, "timing": c.get("timing") if c.get("timing") in TIMINGS else TIMINGS[0],
-                         "checked_by": (c.get("checked_by") or "").strip()})
+                         "checked_by": (c.get("checked_by") or "").strip(),
+                         "date_text": c.get("date_text") or "", "date_unsure": bool(c.get("date_unsure")),
+                         "name_text": c.get("name_text") or "", "name_unsure": bool(c.get("name_unsure"))})
+        # 日付は左から右へ増えるはず。前の列より前の日付なら、どちらかの読み違い
+        dated = [c for c in cols if c["date"]]
+        for a, b in zip(dated, dated[1:]):
+            if b["date"] < a["date"]:
+                a["date_unsure"] = b["date_unsure"] = True
         marks = {}
         def pid(x):  # point_id が違えば、紙の行番号で点検箇所を当てる
             if x.get("point_id") in point_ids:
@@ -341,7 +394,16 @@ def to_draft(data, sheets, existing):
         if not out_cols:
             warnings.append(f"{no}ページ目「{sheet['title']}」は記入がありませんでした")
             continue
-        pages.append({"page": no, "sheet_id": sheet["id"], "title": sheet["title"], "title_on_paper": pg.get("title_on_paper") or "",
+        today = dt.date.today().isoformat()
+        if any(c["date"] and c["date"] > today for c in out_cols):
+            warnings.append(f"{no}ページ目「{sheet['title']}」に今日より先の日付があります。年月を確認してください")
+        if any(c["date_unsure"] for c in out_cols):
+            warnings.append(f"{no}ページ目「{sheet['title']}」に自信のない日付があります（黄色）。紙の画像と見比べてください")
+        if any(c["name_unsure"] or not c["checked_by"] for c in out_cols):
+            warnings.append(f"{no}ページ目「{sheet['title']}」に読めなかった・自信のない点検者があります（黄色）。紙と見比べてください")
+        if any(not c["date"] for c in out_cols):
+            warnings.append(f"{no}ページ目「{sheet['title']}」に日付の分からない列があります。日付を入れてください")
+        pages.append({"page": no, "sheet_id": sheet["id"], "process": sheet.get("process") or "", "title": sheet["title"], "title_on_paper": pg.get("title_on_paper") or "",
                       "comment": pg.get("comment") or "", "columns": out_cols,
                       "points": [{"id": p["id"], "location": p.get("location"), "item_text": p["item_text"]} for p in sheet["points"]]})
     return {"pages": pages, "warnings": warnings}

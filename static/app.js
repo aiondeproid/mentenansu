@@ -2796,7 +2796,9 @@ async function openInstrument(id) {
     <ul class="timeline">${i.events.map(ev => `<li class="${ev.event === "故障" || ev.event === "廃棄" ? "futeiki" : ""}" style="cursor:default">
       <div class="tl-date">${ev.event_date ? fmtDate(ev.event_date) : "日付なし"}${ev.date_uncertain ? `<span class="chip-uncertain" title="元の表記: ${h(ev.date_raw)}">要確認</span>` : ""}
         ・ ${h(ev.event)}${ev.author ? ` ・ ${h(ev.author)}` : ""}${ev.source === "xls" ? ' <span class="muted">（台帳から）</span>' : ""}
-        ${ev.calibration_id  // 校正記録から作った履歴は検査記録の方で直す・消す
+        ${ev.action_cal_id  // 処置記録書から作った履歴は処置記録書の方で直す・消す
+          ? `<button type="button" class="btn small iev-act" data-cal="${ev.action_cal_id}" style="float:right">処置記録書を開く</button>`
+          : ev.calibration_id  // 校正記録から作った履歴は検査記録の方で直す・消す
           ? `<button type="button" class="btn small iev-cal" data-cal="${ev.calibration_id}" style="float:right">検査記録を開く</button>`
           : `<button type="button" class="btn small iev-del" data-id="${ev.id}" style="float:right">削除</button>`}</div>
       ${ev.note ? `<div class="tl-title">${h(ev.note)}</div>` : ""}</li>`).join("") || '<li class="muted" style="cursor:default">記録なし</li>'}</ul>`, `
@@ -2809,6 +2811,7 @@ async function openInstrument(id) {
   });
   $("#edit-inst").addEventListener("click", () => openInstrumentForm(i));
   $$(".iev-cal").forEach(b => b.addEventListener("click", () => openCalibration(+b.dataset.cal)));
+  $$(".iev-act").forEach(b => b.addEventListener("click", () => openScaleAction(+b.dataset.cal, id)));
   $$(".iev-del").forEach(b => b.addEventListener("click", async () => {
     if (!confirm("この記録を削除しますか？")) return;
     try { await api(`/instrument-events/${b.dataset.id}`, { method: "DELETE" }); toast("削除しました"); openInstrument(id); }
@@ -2934,8 +2937,12 @@ const calRefText = (f, c) => f.type === "temp" ? (c.reference ? `デジタル温
 function calVerdict(f, c) {
   if (f.type === "conveyor") return c.result ? calResult(c.result) : '<span class="muted">未判定</span>';
   const u = calUnit(f);
-  return `${c.ng_count ? `<span class="lv over">否 ${c.ng_count}${u}</span> ` : ""}${c.ok_count ? `<span class="lv ok">合 ${c.ok_count}${u}</span>` : ""}`;
+  return `${c.ng_count ? `<span class="lv over">否 ${c.ng_count}${u}</span> ` : ""}${c.ok_count ? `<span class="lv ok">合 ${c.ok_count}${u}</span>` : ""}${calActionBadge(f, c)}`;
 }
+/* 秤: 否の秤の処置記録書（日常点検不合格時の処置記録書）が済んだか */
+const calActionBadge = (f, c) => f.type !== "scale" || !c.ng_count ? ""
+  : (c.action_done || 0) >= c.ng_count ? ' <span class="lv ok" title="否の秤はすべて処置記録書が済んでいます">処置済</span>'
+  : ` <span class="lv soon" title="否の秤の処置記録書が済んでいません">処置 未 ${c.ng_count - (c.action_done || 0)}台</span>`;
 async function drawCalibrationsAll(el, forms) {
   const list = await api("/calibrations");
   const byForm = new Map(forms.map(k => [k, list.filter(c => c.form === k)]));
@@ -2990,7 +2997,7 @@ async function drawCalibrations(el) {
   const unit = calUnit(f);
   const verdict = c => f.type === "conveyor"
     ? (c.result ? calResult(c.result) : '<span class="muted">未判定</span>')
-    : `${c.ng_count ? `<span class="lv over">否 ${c.ng_count}${unit}</span> ` : ""}${c.ok_count ? `<span class="lv ok">合 ${c.ok_count}${unit}</span>` : ""}`;
+    : `${c.ng_count ? `<span class="lv over">否 ${c.ng_count}${unit}</span> ` : ""}${c.ok_count ? `<span class="lv ok">合 ${c.ok_count}${unit}</span>` : ""}${calActionBadge(f, c)}`;
   const refHead = temp && f.type !== "magnet" ? "使用基準器" : f.reference_label, countHead = f.type === "magnet" ? "か所数" : temp ? "台数" : "測定";
   el.innerHTML = `
     <div class="toolbar">
@@ -3222,10 +3229,11 @@ function calScaleBody(f, c) {
         <td class="l small">${h(i.division || "")}${i.ranges?.length ? "" : '<div class="cal-sub">判定は手で</div>'}</td>
         <td>${pick("appearance", d.appearance)}</td><td>${pick("level", d.level)}</td>
         ${w(1, d)}${w(2, d)}${w(3, d)}
-        <td><span data-out="result"></span><select name="result_manual" title="選ぶと自動の判定より優先">${calOpt(["合", "否"], d.result_manual, "自動")}</select></td>
+        <td><span data-out="result"></span><select name="result_manual" title="選ぶと自動の判定より優先">${calOpt(["合", "否"], d.result_manual, "自動")}</select>${calActionButton(c, saved.get(i.id))}</td>
         <td><input name="remark" value="${h(d.remark || "")}" class="short"></td>
       </tr>`).join("")}</tbody></table>
-      <p class="hint">検査しなかった秤は空欄のままにすると残りません（分銅の欄だけでは残りません）。</p>`,
+      <p class="hint">検査しなかった秤は空欄のままにすると残りません（分銅の欄だけでは残りません）。否の秤は保存すると「処置記録書」ボタンが出ます（日常点検不合格時の処置記録書）。</p>`,
+    bind: () => $$(".cal-act").forEach(b => b.addEventListener("click", () => openScaleAction(c.id, +b.dataset.inst))),
     read: tr => {
       const g = name => $(`[name=${name}]`, tr).value;
       return { instrument_id: lines[+tr.dataset.n].inst.id, appearance: g("appearance"), level: g("level"), result_manual: g("result_manual"), remark: g("remark"),
@@ -3399,7 +3407,7 @@ async function openCalibration(id, form = calibState.form) {
     refresh();
   });
   $("#del-cal")?.addEventListener("click", async () => {
-    if (!confirm(temp ? "この検査記録を削除しますか？（機器の履歴の「校正」も消えます）" : "この校正記録を削除しますか？")) return;
+    if (!confirm(temp ? `この検査記録を削除しますか？（機器の履歴の「校正」${f.type === "scale" ? "と、否の秤の処置記録書" : ""}も消えます）` : "この校正記録を削除しますか？")) return;
     try { await api(`/calibrations/${id}`, { method: "DELETE" }); closeModal(); toast("削除しました"); router(); }
     catch (ex) { toast(ex.message); }
   });
@@ -3419,6 +3427,100 @@ async function openCalibration(id, form = calibState.form) {
       instState.kind = CALIB_TAB;
       if (location.hash.startsWith("#/instruments")) await renderInstruments();
       else location.hash = `#/instruments/c${res.id}`;
+    } catch (ex) { $("#form-err").textContent = ex.message; $("#form-err").hidden = false; }
+  };
+}
+/* 秤の否の行のボタン（保存済みの行だけ。処置記録書があれば済・未済を出す） */
+function calActionButton(c, row) {
+  if (!c.id || !row || (row.result !== "否" && !row.action)) return "";
+  const a = row.action;
+  return `<button type="button" class="btn small cal-act${a?.done ? "" : " danger"}" data-inst="${row.instrument_id}" title="秤量器の日常点検不合格時の処置記録書">${a ? (a.done ? "処置済" : "処置中") : "処置記録書"}</button>`;
+}
+
+/* ================================================================ 秤量器の日常点検不合格時の処置記録書（scale_action.py）
+   校正の「秤」で否になった秤 1 台に 1 枚。検査日・台帳の項目・点検結果は校正記録から転記、前回合格日も自動 */
+async function openScaleAction(calId, instId) {
+  const x = await api(`/calibrations/${calId}/actions/${instId}`);
+  const { cal, inst, row, choices } = x, a = x.action, d = a?.data || {}, rd = row?.data || {};
+  const category = a?.category || x.auto_category || "";
+  const ok = v => v === true ? calResult("合") : v === false ? calResult("否") : "";
+  const weights = [1, 2, 3].filter(i => rd[`w${i}`] || rd[`r${i}`] != null).map(i => `<tr>
+    <td>${h(rd[`w${i}`] || "")}</td><td class="num">${rd[`r${i}`] ?? ""}</td>
+    <td class="num">${rd[`diff${i}`] != null ? calG(rd[`diff${i}`]) : ""}${rd[`tol${i}`] != null ? ` <span class="muted">/ ±${rd[`tol${i}`]}g</span>` : ""}</td><td>${ok(rd[`ok${i}`])}</td></tr>`).join("");
+  const field = (name, label, val, attrs = "") => `<label class="field"><span>${label}</span><input name="${name}" value="${h(val || "")}" ${attrs}></label>`;
+  const dateField = (name, label, val) => field(name, label, val, 'type="date"');
+  const catOptions = `<option value="">選んでください</option>` + Object.entries(choices.categories)
+    .map(([k, label]) => `<option value="${h(k)}" ${k === category ? "selected" : ""}>${h(label)}</option>`).join("");
+  openModal(`${x.title}　${inst.kind} ${inst.no}`, `
+    <p class="muted" style="margin-top:0">様式№ ${h(x.code)}　${h(cal.form)} ${fmtDate(cal.inspected_on)} の検査記録とリンクしています（点検結果は検査記録から）。</p>
+    <dl class="info">
+      <dt>検査日</dt><dd>${fmtDate(cal.inspected_on)}</dd>
+      <dt>台帳番号</dt><dd>${h(inst.ledger_no || inst.no)}</dd><dt>ランク</dt><dd>${h(inst.rank || "")}</dd>
+      <dt>メーカー・型式</dt><dd>${h([inst.maker, inst.model].filter(Boolean).join(" "))}</dd>
+      <dt>用途</dt><dd>${h([inst.plant, inst.purpose].filter(Boolean).join(" "))}</dd>
+      <dt>最大秤量・目量</dt><dd>${h([inst.capacity, inst.division].filter(Boolean).join(" ／ "))}</dd>
+    </dl>
+    <h3 class="sa-h">◆日常点検不具合結果 ${row ? calResult(row.result) : '<span class="err">（検査記録にこの秤の行がありません）</span>'}</h3>
+    <div class="sa-res">
+      <table class="list"><thead><tr><th>(1) 目視点検</th><th>判定</th></tr></thead><tbody>
+        <tr><td>① 外観の損傷・不具合がないこと</td><td>${rd.appearance ? calResult(rd.appearance) : ""}</td></tr>
+        <tr><td>② 秤の水平がとれること</td><td>${rd.level ? calResult(rd.level) : ""}</td></tr></tbody></table>
+      <table class="list"><thead><tr><th>分銅重量</th><th>表示重量</th><th>器差</th><th>判定</th></tr></thead><tbody>
+        ${weights || '<tr><td colspan="4" class="muted">分銅点検の記録なし</td></tr>'}</tbody></table>
+    </div>
+    ${rd.remark ? `<p class="muted">備考：${h(rd.remark)}</p>` : ""}
+    <h3 class="sa-h">検査の評価</h3>
+    <div class="form-grid" id="sa-form">
+      <label class="field full"><span>不合格の内容${x.auto_category ? `<span class="hint">（点検結果からは「${h(x.auto_category)}」）</span>` : ""}</span>
+        <select name="category">${catOptions}</select></label>
+      ${field("checker", "担当者（品管）", a ? d.checker : currentUser(), 'list="author-list"')}${dateField("checker_on", "日付", a ? d.checker_on : state.meta.today)}
+      ${field("leader", "確認 品管L", d.leader, 'list="author-list"')}${dateField("leader_on", "日付", d.leader_on)}
+      <h3 class="sa-h full">★不適合時の処置記録</h3>
+      ${field("manager", "担当：品質管理責任者 氏名", d.manager, 'list="author-list"')}
+      <div class="field full"><span>１．機器の処置</span>${radioGroup("equip_action", choices.equip_actions, d.equip_action)}</div>
+      ${field("equip_other", "その他の内容", d.equip_other)}
+      <label class="field full"><span>処置の内容（任意）</span><textarea name="equip_detail" rows="2" placeholder="例：メーカー修理後、分銅点検で合を確認">${h(d.equip_detail || "")}</textarea></label>
+      <div class="full sa-product">
+        <h3 class="sa-h">２．製品の処置</h3>
+        <div class="form-grid">
+          ${dateField("retro_from", `遡及期間　前回合格日${x.prev_pass ? `<span class="hint">（記録上 ${fmtDate(x.prev_pass)}）</span>` : '<span class="hint">（前回合格の記録なし）</span>'}`, a ? d.retro_from : x.prev_pass)}
+          <div class="field"><span>～ 検査日</span><div style="padding-top:8px">${fmtDate(cal.inspected_on)}</div></div>
+          <div class="field full"><span>検査記録の妥当性評価（器差を補正し、検査結果を再評価した結果）</span>${radioGroup("validity", choices.validity, d.validity)}</div>
+          <label class="field full"><span>問題補足説明</span><textarea name="validity_note" rows="2">${h(d.validity_note || "")}</textarea></label>
+          <div class="field full"><span>妥当性不明時の再確認</span><div class="radio-row">${choices.rechecks.map(v => `<label class="check"><input type="checkbox" name="rechecks" value="${h(v)}" ${(d.rechecks || []).includes(v) ? "checked" : ""}> ${h(v)}</label>`).join("")}</div></div>
+          ${field("recheck_eval", "評価", d.recheck_eval)}
+          <div class="field full"><span>３．製品出荷の判断</span>${radioGroup("ship", choices.ship, d.ship)}</div>
+        </div>
+      </div>
+    </div>
+    <p class="err" id="form-err" hidden></p>`, `
+    <button type="button" class="btn left" id="sa-back">検査記録に戻る</button>
+    ${a ? `<button type="button" class="btn danger" id="sa-del">削除</button>` : ""}
+    <a class="btn" href="/print/calibrations/${calId}/actions/${instId}" target="_blank" rel="noopener" title="保存した内容を印刷します（まだなら検査記録の内容だけ）">印刷</a>
+    <button type="button" class="btn" data-close>キャンセル</button><button type="submit" class="btn primary">保存</button>`);
+  modal.classList.add("wide");
+  const form = $("#sa-form");
+  const sync = () => {  // 目視のみ不合格は製品に影響なし（製品の処置は不要）、「その他」の内容はその他のときだけ
+    $(".sa-product", form).hidden = $("[name=category]", form).value === "目視のみ";
+    $("[name=equip_other]", form).closest(".field").hidden = $("[name=equip_action]:checked", form)?.value !== "その他";
+  };
+  form.addEventListener("change", sync);
+  sync();
+  $("#sa-back").addEventListener("click", () => openCalibration(calId));
+  $("#sa-del")?.addEventListener("click", async () => {
+    if (!confirm("この処置記録を削除しますか？（秤の履歴の「処置」も消えます）")) return;
+    try { await api(`/calibrations/${calId}/actions/${instId}`, { method: "DELETE" }); toast("削除しました"); openCalibration(calId); }
+    catch (ex) { toast(ex.message); }
+  });
+  $("#modal-form").onsubmit = async e => {
+    e.preventDefault();
+    const data = { rechecks: $$("[name=rechecks]:checked", form).map(el => el.value) };
+    for (const el of $$("[name]", form)) if (el.type !== "checkbox" && (el.type !== "radio" || el.checked)) data[el.name] = el.value;
+    for (const k of ["equip_action", "validity", "ship"]) data[k] ??= "";
+    try {
+      const res = await api(`/calibrations/${calId}/actions/${instId}`, { method: "PUT", body: data });
+      toast(res.done ? "保存しました（処置済み）" : "保存しました（処置中。機器の処置・出荷の判断を入れると処置済みになります）", res.done ? 2600 : 5000);
+      openCalibration(calId);
     } catch (ex) { $("#form-err").textContent = ex.message; $("#form-err").hidden = false; }
   };
 }
@@ -4057,14 +4159,15 @@ async function copyText(text) {
 
 function openPlaScan() {
   const api_ = plaState.meta.scan_api;
-  openModal(`紙のチェック表を取り込む（${plaState.process}）`, `
+  openModal("紙のチェック表を取り込む", `
     <p style="margin-top:0">スキャンした「プラスチック部品チェック表」の PDF を Gemini に読ませて、点検の記録にします。
+      前工程・後工程・タレ工程の表が 1 つの PDF に混ざっていてもかまいません。
       読み取った結果は保存する前にマス目で確認・修正できます。</p>
-    <label class="field"><span>点検した年月<em class="hint">（紙の日付に年月がないときの手がかり）</em></span>
-      <input type="month" name="month" value="${h(plaState.month)}"></label>
+    <label class="field"><span>読ませる PDF<em class="hint">（選んでおくと、確認画面に紙の画像が出て日付やマークを見比べられます）</em></span>
+      <input type="file" name="file" accept="application/pdf,.pdf"></label>
     <ol class="scan-steps">
       <li><button type="button" class="btn" id="scan-copy">プロンプトをコピー</button>
-        <span class="muted">工程「${h(plaState.process)}」のチェック表の一覧と、答えの形の指示が入っています</span></li>
+        <span class="muted">全工程のチェック表の一覧と、答えの形の指示が入っています</span></li>
       <li><a class="btn" href="https://gemini.google.com/app" target="_blank" rel="noopener">Gemini を開く</a>
         <span class="muted">PDF を添付して、コピーした文章を貼り付けて送ります</span></li>
       <li>Gemini の答え（<code>{</code> から始まる JSON）を全部コピーして、ここに貼り付けます
@@ -4074,28 +4177,31 @@ function openPlaScan() {
       会社の記録を送るので、会社で使ってよいアカウントの Gemini を使ってください。</p>
     ${api_ ? `<details class="scan-api"><summary>API キーで自動で読み取る</summary>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
-        <input type="file" name="file" accept="application/pdf,.pdf">
-        <button type="button" class="btn" id="scan-go">PDF を読み取る</button>
+        <button type="button" class="btn" id="scan-go">上で選んだ PDF を読み取る</button>
       </div><p class="muted" style="font-size:13px">1 ページに数十秒かかります。</p></details>` : ""}
     <p class="err" id="form-err" hidden></p>`, `
     <button type="button" class="btn" data-close>キャンセル</button>
     <button type="submit" class="btn primary" id="scan-paste">貼り付けた答えを取り込む</button>`);
   const form = $("#modal-form");
   const err = msg => { $("#form-err").textContent = msg; $("#form-err").hidden = !msg; };
-  const month = () => form.elements.month.value || plaState.month;
   const busy = async (b, label, fn) => {
     const old = b.textContent;
     b.disabled = true; b.textContent = label; err("");
     try {
-      const draft = await fn();
+      const file = form.elements.file.files[0];
+      const fd = new FormData();
+      if (file) fd.append("file", file);
+      // 紙の画像は読み取りと同時に作る（失敗しても確認画面は出す）
+      const [draft, imgs] = await Promise.all([fn(), file ? api("/pla/scan/pages", { method: "POST", body: fd }).catch(() => null) : null]);
       if (!draft.pages.length) return err(["読み取れたチェック表がありませんでした。", ...draft.warnings].join(" "));
-      openPlaScanDraft(draft);
+      if (file && !imgs) toast("紙の画像を作れませんでした。画像なしで確認してください", 4000);
+      openPlaScanDraft({ ...draft, images: imgs?.images || [] });
     } catch (ex) { err(ex.message); }
     finally { if (b.isConnected) { b.disabled = false; b.textContent = old; } }
   };
   $("#scan-copy").addEventListener("click", async () => {
     try {
-      const r = await api(`/pla/scan/prompt?process=${encodeURIComponent(plaState.process)}&month=${month()}`);
+      const r = await api("/pla/scan/prompt");
       if (await copyText(r.prompt)) toast("プロンプトをコピーしました。Gemini に PDF と一緒に貼り付けてください", 4000);
       else window.prompt("この文章をコピーしてください", r.prompt);
     } catch (ex) { err(ex.message); }
@@ -4104,21 +4210,21 @@ function openPlaScan() {
     e.preventDefault();
     const text = form.elements.pasted.value.trim();
     if (!text) return err("Gemini の答えを貼り付けてください");
-    busy($("#scan-paste"), "取り込み中…", () => api("/pla/scan/paste", { method: "POST", body: { process: plaState.process, text } }));
+    busy($("#scan-paste"), "取り込み中…", () => api("/pla/scan/paste", { method: "POST", body: { text } }));
   };
   $("#scan-go")?.addEventListener("click", () => {
     const file = form.elements.file.files[0];
     if (!file) return err("PDF を選んでください");
     const fd = new FormData();
     fd.append("file", file);
-    fd.append("process", plaState.process);
-    fd.append("month", month());
     busy($("#scan-go"), "読み取り中…", () => api("/pla/scan", { method: "POST", body: fd }));
   });
 }
 
 function openPlaScanDraft(draft) {
   const pages = draft.pages;
+  const opened = new Set();  // 全体を広げて見ているページ
+  const wd = d => d ? "（" + "日月火水木金土"[new Date(d + "T00:00").getDay()] + "）" : "";
   let overwrite = false;
   const cellsOf = (pi, ci) => pages[pi].columns[ci].cells;
   const draw = () => {
@@ -4132,12 +4238,16 @@ function openPlaScanDraft(draft) {
       <p class="scan-legend"><span class="scan-sw unsure"></span>読めなかったマス（${unsure}）
         <span class="scan-sw clash"></span>記録済みと違うマス（${clash}）</p>
       ${pages.map((p, pi) => `<section class="scan-page">
-        <h3>${h(p.title)} <span class="sub">${p.page}ページ目${p.title_on_paper && p.title_on_paper !== p.title ? `・紙の題名「${h(p.title_on_paper)}」` : ""}</span></h3>
+        <h3>${h(p.title)} <span class="sub">${h(p.process)}・${p.page}ページ目${p.title_on_paper && p.title_on_paper !== p.title ? `・紙の題名「${h(p.title_on_paper)}」` : ""}</span></h3>
         ${p.comment ? `<p class="muted" style="font-size:13px">読み取りのメモ: ${h(p.comment)}</p>` : ""}
+        ${draft.images[p.page - 1] ? `<div class="scan-paper ${opened.has(pi) ? "open" : ""}" data-paper="${pi}" title="クリックで全体を表示／たたむ">
+          <img src="${draft.images[p.page - 1]}" alt="${p.page}ページ目の紙"></div>` : ""}
         <div class="table-wrap"><table class="list plain scan-grid"><thead>
-          <tr><th rowspan="3">点検箇所・項目</th>${p.columns.map((c, ci) => `<th><input type="date" data-col="${pi}:${ci}" data-k="date" value="${h(c.date || "")}" class="${c.date ? "" : "missing"}"></th>`).join("")}</tr>
+          <tr><th rowspan="3">点検箇所・項目</th>${p.columns.map((c, ci) => `<th class="${c.date_unsure ? "unsure" : ""}"><input type="date" data-col="${pi}:${ci}" data-k="date" value="${h(c.date || "")}" class="${c.date ? "" : "missing"}">
+            <div class="scan-date-sub">${c.date_text ? `紙「${h(c.date_text)}」` : ""}${wd(c.date)}</div></th>`).join("")}</tr>
           <tr>${p.columns.map((c, ci) => `<th><select data-col="${pi}:${ci}" data-k="timing">${plaState.meta.timings.map(t => `<option ${t === c.timing ? "selected" : ""}>${t}</option>`).join("")}</select></th>`).join("")}</tr>
-          <tr>${p.columns.map((c, ci) => `<th><input data-col="${pi}:${ci}" data-k="checked_by" value="${h(c.checked_by)}" placeholder="点検者"></th>`).join("")}</tr>
+          <tr>${p.columns.map((c, ci) => `<th class="${c.name_unsure || !c.checked_by ? "unsure" : ""}"><input data-col="${pi}:${ci}" data-k="checked_by" value="${h(c.checked_by)}" placeholder="点検者" list="author-list">
+            ${c.name_text && c.name_text !== c.checked_by ? `<div class="scan-date-sub">紙「${h(c.name_text)}」</div>` : ""}</th>`).join("")}</tr>
         </thead><tbody>
           ${p.points.map(pt => `<tr><td class="scan-pt">${pt.location ? `<span class="muted">${h(pt.location)}</span><br>` : ""}${h(pt.item_text.replace(/\n/g, " "))}</td>
             ${p.columns.map((c, ci) => {
@@ -4160,7 +4270,13 @@ function openPlaScanDraft(draft) {
     $$("#modal-body [data-col]").forEach(el => el.addEventListener("change", () => {
       const [pi, ci] = el.dataset.col.split(":").map(Number);
       pages[pi].columns[ci][el.dataset.k] = el.value.trim() || (el.dataset.k === "date" ? null : "");
-      if (el.dataset.k === "date") el.classList.toggle("missing", !el.value);
+      if (el.dataset.k === "date") { pages[pi].columns[ci].date_unsure = false; draw(); }
+      if (el.dataset.k === "checked_by") { pages[pi].columns[ci].name_unsure = false; draw(); }
+    }));
+    $$("#modal-body [data-paper]").forEach(el => el.addEventListener("click", () => {
+      const pi = +el.dataset.paper;
+      opened.has(pi) ? opened.delete(pi) : opened.add(pi);
+      el.classList.toggle("open");
     }));
     $$("#modal-body [data-cell]").forEach(el => el.addEventListener("change", () => {
       const [pi, ci, id] = el.dataset.cell.split(":").map(Number);
@@ -4184,6 +4300,7 @@ function openPlaScanDraft(draft) {
         const filled = Object.entries(c.cells).filter(([, x]) => x.result);
         if (!filled.length) continue;
         if (!c.date) return err(`「${p.title}」に日付が入っていない列があります`);
+        if (!(c.checked_by || "").trim()) return err(`「${p.title}」${fmtDate(c.date)} ${c.timing} の点検者を入れてください`);
         const bad = filled.find(([, x]) => x.result === "?");
         if (bad) return err(`「${p.title}」${fmtDate(c.date)} ${c.timing} に読めなかったマス（？）があります。○・×・－ を選ぶか空にしてください`);
         const noNote = filled.find(([, x]) => x.result === "ng" && !(x.note || "").trim());
@@ -4196,7 +4313,7 @@ function openPlaScanDraft(draft) {
     if (!byKey.size) return err("保存するマスがありません");
     try {
       const r = await api("/pla/scan/save", { method: "POST", body: {
-        process: plaState.process, file_name: draft.file_name, overwrite, checked_by: currentUser(), entries: [...byKey.values()] } });
+        process: [...new Set(pages.map(p => p.process))].join("・"), file_name: draft.file_name, overwrite, checked_by: currentUser(), entries: [...byKey.values()] } });
       closeModal();
       toast(r.skipped ? `${r.saved} 箇所を保存しました（記録済みの ${r.skipped} 箇所はそのままです）` : `${r.saved} 箇所を保存しました`, 5000);
       router();

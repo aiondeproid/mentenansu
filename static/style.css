@@ -844,9 +844,23 @@ dialog#modal.wide { width: min(1240px, calc(100vw - 24px)); }
 .scan-grid th input.missing { background: #fff3c4; }
 .scan-cell select { width: 52px; font-size: 15px; padding: 2px; }
 .scan-cell input { display: block; width: 118px; margin-top: 3px; font-size: 12px; padding: 2px 4px; }
+.scan-grid th.unsure { background: #fff3c4; }
+.scan-date-sub { font-size: 11px; color: var(--muted); font-weight: normal; white-space: nowrap; }
+.scan-paper { max-height: 230px; overflow: hidden; border: 1px solid var(--line, #ddd); border-radius: 6px; margin: 6px 0 8px; cursor: zoom-in; position: relative; }
+.scan-paper::after { content: "クリックで全体"; position: absolute; right: 6px; bottom: 4px; font-size: 11px; background: #fffd; padding: 1px 6px; border-radius: 4px; }
+.scan-paper.open { max-height: none; cursor: zoom-out; }
+.scan-paper.open::after { content: "クリックでたたむ"; }
+.scan-paper img { display: block; width: 100%; }
 .scan-steps { padding-left: 22px; margin: 12px 0; }
 .scan-steps li { margin: 10px 0; }
 .scan-steps .muted { font-size: 13px; margin-left: 6px; }
 .scan-steps textarea { display: block; width: 100%; margin-top: 6px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
 .scan-api { margin: 10px 0; font-size: 14px; }
 .scan-api summary { cursor: pointer; color: var(--muted); }
+/* 秤量器の日常点検不合格時の処置記録書（openScaleAction） */
+.sa-h { margin: 16px 0 8px; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+.form-grid > .sa-h { margin-bottom: 0; }
+.sa-res { display: grid; grid-template-columns: 1fr 1.2fr; gap: 12px; }
+@media (max-width: 760px) { .sa-res { grid-template-columns: 1fr; } }
+.sa-product[hidden] { display: none; }
+.cal-scale .cal-act { display: block; margin-top: 4px; white-space: nowrap; }
