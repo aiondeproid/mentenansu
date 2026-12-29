@@ -342,7 +342,7 @@ def area_filter(alias="e", keep_no_equipment=False):
 def load_rules(conn, equipment_id=None, include_inactive=False):
     cond, args = area_filter()
     sql = """SELECT r.*, e.name AS equipment_name, e.nickname AS equipment_nickname, e.code AS equipment_code,
-                    e.area, e.current_hours,
+                    e.area, e.category AS equipment_category, e.subgroup AS equipment_subgroup, e.current_hours,
                     e.hours_updated
              FROM rules r JOIN equipment e ON e.id = r.equipment_id
              WHERE e.status != '廃止'""" + cond

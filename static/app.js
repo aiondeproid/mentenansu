@@ -1788,6 +1788,8 @@ async function openRecordForm(id, preset = {}) {
 }
 
 /* ================================================================ 交換アラート（定期項目） */
+/* 場所の絞り込み（エリア → 種類 → 小分類）。画面を移っても覚えておく */
+const planLoc = { area: "", cat: "", sub: "" };
 async function renderPlans() {
   const rules = await api("/rules" + areaQS());
   const counts = { over: 0, soon: 0, unknown: 0, ok: 0 };
@@ -1799,17 +1801,54 @@ async function renderPlans() {
       </div>
       <button class="btn primary lg" id="new-rule">項目を追加</button>
     </div>
+    <div class="loc-filter" id="plan-loc"></div>
     <p class="muted" style="font-size:13px;margin:0 0 10px">日数基準は前回実施日から、稼働時間基準は設備のアワーメーター（設備台帳で入力）から、臨時の項目は期限日から判定します。「14日以内」または「残り2割以下」で「まもなく」になります。臨時の項目は完了の作業記録を保存すると終わります。</p>
     <div class="table-wrap"><table class="list responsive"><thead><tr>
-      <th>状態</th><th>設備</th><th>項目</th><th>間隔</th><th>前回実施</th><th>次回期限（日数）</th><th>稼働時間</th><th></th>
+      <th>状態</th><th>設備・場所</th><th>項目</th><th>間隔</th><th>前回実施</th><th>次回期限（日数）</th><th>稼働時間</th><th></th>
     </tr></thead><tbody id="rules-body"></tbody></table></div>`;
+
+  const areaOf = r => r.area || "その他";
+  const catOf = r => r.equipment_category || "その他";
+  const subOf = r => r.equipment_subgroup || "その他";
+  /* ボタン 1 つ分。件数と、期限超過・まもなくの数を添える */
+  const locChip = (key, value, label, list, cur, color) => {
+    const over = list.filter(r => r.level === "over").length, soon = list.filter(r => r.level === "soon").length;
+    return `<button type="button" class="chip ${color ? "cat" : ""} ${cur === value ? "on" : ""}" data-lk="${key}" data-lv="${h(value)}" ${color ? catStyle(label) : ""}>
+      ${h(label)} <b>${list.length}</b>${over ? `<span class="loc-n over" title="期限超過">${over}</span>` : ""}${soon ? `<span class="loc-n soon" title="まもなく">${soon}</span>` : ""}</button>`;
+  };
+  const locRow = (key, title, list, of, order, color) => {
+    const groups = groupBy(list, of, order);
+    if (groups.length < 2 && !planLoc[key]) return "";
+    return `<div class="loc-row"><span class="ctl-label">${title}</span>
+      ${locChip(key, "", "すべて", list, planLoc[key])}${groups.map(([v, l]) => locChip(key, v, v, l, planLoc[key], color)).join("")}</div>`;
+  };
 
   const draw = () => {
     const show = new Set($$(".lv-filter").filter(c => c.checked).map(c => c.value));
-    $("#rules-body").innerHTML = rules.filter(r => show.has(r.level)).map(r => `
+    const byLv = rules.filter(r => show.has(r.level));
+    // 選んだ場所が今の絞り込みで無くなっていたら外す
+    if (planLoc.area && !byLv.some(r => areaOf(r) === planLoc.area)) planLoc.area = "";
+    const inA = state.area ? byLv : byLv.filter(r => !planLoc.area || areaOf(r) === planLoc.area);
+    if (planLoc.cat && !inA.some(r => catOf(r) === planLoc.cat)) planLoc.cat = "";
+    const inC = inA.filter(r => !planLoc.cat || catOf(r) === planLoc.cat);
+    if (planLoc.sub && !inC.some(r => subOf(r) === planLoc.sub)) planLoc.sub = "";
+    const list = inC.filter(r => !planLoc.sub || subOf(r) === planLoc.sub);
+
+    $("#plan-loc").innerHTML =
+      (state.area ? "" : locRow("area", "エリア", byLv, areaOf, state.meta.areas || [])) +
+      locRow("cat", "種類", inA, catOf, state.meta.categories || [], true) +
+      (planLoc.cat ? locRow("sub", "小分類", inC, subOf, state.meta.subgroup_order?.[planLoc.cat] || []) : "");
+    $$("#plan-loc [data-lk]").forEach(b => b.addEventListener("click", () => {
+      planLoc[b.dataset.lk] = b.dataset.lv;
+      if (b.dataset.lk === "area") planLoc.cat = planLoc.sub = "";
+      if (b.dataset.lk === "cat") planLoc.sub = "";
+      draw();
+    }));
+
+    $("#rules-body").innerHTML = list.map(r => `
       <tr data-rule="${r.id}" style="${r.active ? "" : "opacity:.5"}">
         <td>${lvBadge(r.level)}${ruleOff(r)}</td>
-        <td class="eqcol" data-label="設備">${eqLabel(r)}</td>
+        <td class="eqcol" data-label="設備">${eqLabel(r)}<div class="loc-path">${h([state.area ? "" : r.area, r.equipment_category, r.equipment_subgroup].filter(Boolean).join(" ＞ "))}</div></td>
         <td data-label="項目"><strong>${h(r.title)}</strong>${r.note ? `<div class="muted" style="font-size:12px">${h(r.note)}</div>` : ""}</td>
         <td class="nowrap" data-label="間隔">${ruleInterval(r)}</td>
         <td class="nowrap" data-label="前回">${r.last_done_date ? fmtDate(r.last_done_date) : '<span class="muted">未登録</span>'}</td>

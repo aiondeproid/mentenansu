@@ -864,3 +864,13 @@ dialog#modal.wide { width: min(1240px, calc(100vw - 24px)); }
 @media (max-width: 760px) { .sa-res { grid-template-columns: 1fr; } }
 .sa-product[hidden] { display: none; }
 .cal-scale .cal-act { display: block; margin-top: 4px; white-space: nowrap; }
+
+/* 交換アラート: 場所の絞り込み（エリア → 種類 → 小分類） */
+.loc-filter:empty { display: none; }
+.loc-filter { display: flex; flex-direction: column; gap: 6px; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 10px; margin-bottom: 10px; }
+.loc-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.loc-row .ctl-label { min-width: 4em; font-size: 12px; font-weight: 700; color: var(--text-2); }
+.loc-n { display: inline-block; min-width: 1.6em; margin-left: 4px; padding: 0 5px; border-radius: 999px; font-size: 11px; font-weight: 700; text-align: center; }
+.loc-n.over { color: #fff; background: var(--lv-over); }
+.loc-n.soon { color: var(--lv-soon); background: var(--lv-soon-bg); }
+.loc-path { font-size: 11px; color: var(--text-2); margin-top: 2px; }
